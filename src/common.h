@@ -40,7 +40,6 @@ typedef std::basic_string<uint16_t, std::char_traits<uint16_t>, std::allocator<u
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wreturn-type"
 
-#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 
 #pragma GCC diagnostic ignored "-Wpragmas"
 #pragma GCC diagnostic ignored "-Wunused-local-typedefs"

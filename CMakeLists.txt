@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.22)
+project(CLEO CXX)
+set(CMAKE_CXX_STANDARD 20)
+
+# Hooks go through Mod Loader's ShadowHook (exported by libmodloader.so, already loaded when it loads this plugin)
+set(ML ${CMAKE_CURRENT_LIST_DIR}/../modloader-android CACHE PATH "modloader-android checkout, built")
+set(SH ${ML}/third_party/shadowhook/shadowhook/src/main/cpp)
+add_library(modloader SHARED IMPORTED)
+set_target_properties(modloader PROPERTIES IMPORTED_LOCATION ${ML}/build/libmodloader.so)
+
+add_library(CLEO SHARED src/core.cpp src/strutils.cpp src/text.cpp src/touch.cpp src/ui.cpp src/utils.cpp)
+target_include_directories(CLEO PRIVATE ${SH}/include ${SH}/third_party/xdl)
+target_compile_options(CLEO PRIVATE -fvisibility=hidden -Wno-deprecated-declarations)
+target_link_libraries(CLEO modloader log)
+target_link_options(CLEO PRIVATE -Wl,-z,max-page-size=16384)

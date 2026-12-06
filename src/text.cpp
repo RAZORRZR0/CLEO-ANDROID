@@ -20,12 +20,9 @@ namespace text
 		add_gxt_entry("SPLASH", VERSION_STR);
 		// script menu
 		add_gxt_entry("CLDSC", VERSION_STR "~n~" COPYRIGHT "~n~" WEBPAGE); // SA, LCS, VCS PSP
-		add_gxt_entry("CLDSCL", core::GetGame() == core::GTA3
-			? CLEO_ANDROID "               " VERSION_DATE "                   " COPYRIGHT "          " WWW_WEBPAGE	// III
-			: CLEO_ANDROID "~n~" VERSION_DATE "~n~" COPYRIGHT "~n~" WWW_WEBPAGE);	// VC
 		add_gxt_entry("CLMNU", "cleo menu");
 		add_gxt_entry("CLMNUD", "Touch screen up or down to select a script, center to start it");
-		add_gxt_entry("CLMNUN", "You have no scripts for menu, are you sure the game has STORAGE access permission?");
+		add_gxt_entry("CLMNUN", "You have no scripts for menu; put .csi scripts in the CLEO folder of Mod Loader");
 		add_gxt_entry("CLMNU0", "No such script !");
 		add_gxt_entry("CLMNU1", "Script is already running !");
 		add_gxt_entry("CLMNU2", "<CLEO MENU > Touch screen left or right to select script, center to start, any other screen part to dismiss");

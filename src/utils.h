@@ -6,6 +6,7 @@ namespace utils
 {
 	uint32_t get_tick_count();
 
+	void set_log_file(const std::string &path);
 	void log(const char *fmt, ...);
 	
 	bool list_files_in_dir(std::string dir, std::vector<std::string> &files);

@@ -5,7 +5,7 @@
 
 namespace ui
 {
-	void init();
+	bool init(void *game);
 
 	void show_arrow();
 	void hide_arrow();

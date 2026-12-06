@@ -1,5 +1,6 @@
 #include "utils.h"
-#include "mutex.h"
+#include <mutex>
+#include <sys/time.h>
 
 namespace utils
 {
@@ -11,21 +12,22 @@ namespace utils
 	}
 
 	FILE *log_file = NULL;
+	std::mutex log_mutex;
+
+	void set_log_file(const std::string &path)
+	{
+		std::lock_guard<std::mutex> lock(log_mutex);
+		if (log_file) fclose(log_file);
+		log_file = fopen(path.c_str(), "wt");
+	}
 
 	void log(const char *fmt, ...)
 	{
-		CS_SCOPE(mutex::mlog);
+		std::lock_guard<std::mutex> lock(log_mutex);
 		va_list lst;
 		va_start(lst, fmt);
-		__android_log_vprint(ANDROID_LOG_DEBUG, "AB", fmt, lst);
+		__android_log_vprint(ANDROID_LOG_INFO, "CLEO", fmt, lst);
 		va_end(lst);
-		if (!log_file)
-		{
-		    char str[1024];
-		    sprintf(str, "%s/cleo/cleo.log", getenv("EXTERNAL_STORAGE"));
-			remove(str);
-			log_file = fopen(str, "wt");
-		}
 		if (log_file)
 		{
 			struct timeval tv;
@@ -79,6 +81,7 @@ namespace utils
 	{
 	    FILE *file = fopen(filename.c_str(), "rb");
 	    if (!file) return NULL;
+		size = 0;
 		fseek(file, 0, SEEK_END);
 		size = ftell(file);
 		fseek(file, 0, SEEK_SET);

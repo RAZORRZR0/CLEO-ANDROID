@@ -1,238 +1,234 @@
+// CLEO for GTA San Andreas 2.11 (arm64), loaded by Mod Loader as a native plugin.
+// Scripts (.csa start with the game, .csi start from the menu) and .fxt text go in this plugin's Mod Loader folder.
 #include "core.h"
-#include "core_asm.h"
 #include "core_menu.h"
-#include "armhook.h"
 #include "utils.h"
 #include "strutils.h"
 #include "text.h"
 #include "touch.h"
 #include "ui.h"
-#include "libres.h"
-#include "pattern.h"
-#include "plugins.h"
-#include "mutex.h"
-#include "memutils.h"
+#include "shadowhook.h"
+#include "xdl.h"
+#include <link.h>
+#include <elf.h>
 
 namespace core
 {
-	e_game game;
-	e_game GetGame() { return game; }
+	const char *kGame = "libGame.so";
+	// GNU build ID of the 2.11 arm64 libGame.so: every offset below was read from this build
+	const uint8_t kBuildId[20] = { 0x84, 0xa3, 0xaf, 0x6e, 0x60, 0x20, 0x3e, 0xfe, 0x45, 0xdc,
+								   0x9f, 0x06, 0xb7, 0x7c, 0xe5, 0xca, 0x9e, 0x9d, 0xac, 0xc9 };
+	const char *kVersionName = "2.11.311";
+	const uint32_t kVersionCode = 4234641;
+	const uint32_t VER_GTASA_2_00_OR_HIGHER = 17; // what 0DD6 reported for 2.00 and later
 
-	enum e_game_version
-	{
-		VER_NONE,
-		VER_GTA3_1_4,
-		VER_GTAVC_1_03,
-		VER_GTASA_1_00,
-		VER_GTASA_1_01,
-		VER_GTASA_1_02,
-		VER_GTASA_1_03,
-		VER_GTASA_1_05,
-		VER_GTASA_1_06,
-		VER_GTASA_1_05_GER,
-		VER_GTASA_1_07,
-		VER_GTA3_1_6,
-		VER_GTAVC_1_06,
-		VER_GTASA_1_08,
-		VER_GTALCS_2_2,
-		VER_GTA3_1_8_OR_HIGHER,
-		VER_GTAVC_1_09_OR_HIGHER,
-		VER_GTASA_2_00_OR_HIGHER,
-		VER_GTALCS_2_4_OR_HIGHER,
-		VER_GTALCS_PSP_1_05_OR_HIGHER,
-		VER_GTAVCS_PSP_1_02_OR_HIGHER
-	};
+	// CRunningScript, 2.11 arm64
+	const uint32_t SCRIPT_NEXT = 0x00, SCRIPT_PREV = 0x08, SCRIPT_NAME = 0x10, SCRIPT_BASE_IP = 0x18, SCRIPT_IP = 0x20,
+				   SCRIPT_WAKE_TIME = 0x11C, SCRIPT_NOT_FLAG = 0x122;
 
-	const char *str_game_version[] = {
-		"VER_NONE",
-		"VER_GTA3_1_4",
-		"VER_GTAVC_1_03",
-		"VER_GTASA_1_00",
-		"VER_GTASA_1_01",
-		"VER_GTASA_1_02",
-		"VER_GTASA_1_03",
-		"VER_GTASA_1_05",
-		"VER_GTASA_1_06",
-		"VER_GTASA_1_05_GER",
-		"VER_GTASA_1_07",
-		"VER_GTA3_1_6",
-		"VER_GTAVC_1_06",
-		"VER_GTASA_1_08",
-		"VER_GTALCS_2_2",
-		"VER_GTA3_1_8_OR_HIGHER",
-		"VER_GTAVC_1_09_OR_HIGHER",
-		"VER_GTASA_2_00_OR_HIGHER",
-		"VER_GTALCS_2_4_OR_HIGHER",
-		"VER_GTALCS_PSP_1_05_OR_HIGHER",
-		"VER_GTAVCS_PSP_1_02_OR_HIGHER"
-	};
-
-	int game_ver = VER_NONE;
-	int GetGameVersion() { return game_ver; }
-
-	std::string package_name;
-	const char *GetPackageName() { return package_name.c_str(); }
-
-	std::string package_version_name;
-	const char *GetPackageVersionStr() { return package_version_name.c_str(); }
-
-	int	package_version_code;
-	int GetPackageVersionCode() { return package_version_code; }
-
-	void preload_scripts();
-	void launch_scripts();
-	void save_scripts(uint32_t a = 0, uint32_t b = 0); // params not used for SA
-	void process_opcodes(ptr handle);
+	void *game;
+	uintptr_t image_base;
+	ptr exec_start; size_t exec_size;	// libGame.so code, for 0DDA
+	std::string storage_dir;			// this plugin's Mod Loader folder, with a trailing slash
 
 	struct t_script
 	{
 		std::string name;
 		int32_t invokable_id;
-		uint8_t *handle; // returned by CTheScripts::StartNewScript
-		uint8_t *code; // script code
+		ptr handle;		// CRunningScript, from CTheScripts::StartNewScript
+		ptr code;		// in script_code_buf
 		uint32_t code_size;
-		uint32_t offset; // start ip for script vm, based on ScriptSpace overrun
 		bool wait_passed;
 		uint32_t context[32];
 
-		t_script() : handle(NULL), code(NULL), offset(0) {}
+		t_script() : handle(NULL), code(NULL), code_size(0), wait_passed(false) { memset(context, 0, sizeof(context)); }
 	};
 
 	std::vector<t_script *> scripts;
 
-	t_script *get_script_using_handle(uint8_t *handle)
+	// Scripts run from here; a script's base IP inside it marks it as ours
+	const uint32_t kScriptBufSize = 4 * 1024 * 1024;
+	uint8_t script_code_buf[kScriptBufSize];
+	uint32_t script_code_buf_offset = 0;
+
+	// Script variables are 32-bit, so 0DD0 gives a label as this tag plus its offset in script_code_buf
+	const uint32_t kLabelTag = 0xC0000000;
+
+	struct t_mutex_var { uint32_t id, value; };
+	std::vector<t_mutex_var> mutex_vars;
+
+	template <typename T> inline T &field(ptr structure, uint32_t offset) { return *cast<T *>(structure + offset); }
+
+	t_script *get_script_using_handle(ptr handle)
 	{
-		for (int32_t i = 0; i < scripts.size(); i++)
-			if (scripts[i]->handle == handle)
-				return scripts[i];
+		for (t_script *s : scripts)
+			if (s->handle == handle)
+				return s;
 		return NULL;
 	}
 
-	int32_t image_base; // image base
-
-	struct t_mutex_var
-	{
-		uint32_t id, value;
-	};
-
-	std::vector<t_mutex_var> mutex_vars;
-
-	template <typename T> inline T getfield(ptr structure, uint32_t offset)
-	{
-		return *cast<T *>(structure + offset);
-	}
-
-	template <typename T> inline void setfield(ptr structure, uint32_t offset, T val)
-	{
-		*cast<T *>(structure + offset) = val;
-	}
-
-	template <typename T> inline T select(T val_3, T val_vc, T val_sa, T val_lcs, T val_vcs)
-	{
-		switch (game)
-		{
-		case GTA3: return val_3;
-		case GTAVC: return val_vc;
-		case GTASA: return val_sa;
-		case GTALCS: return val_lcs;
-		case GTAVCS: return val_vcs;
-		}
-	}
-
-	// @windowSize
-	typedef struct { uint32_t w, h; } _windowSize;
-	_windowSize *windowSize;
-
-	// @windowSize LCS
-	typedef struct { uint32_t h, w; } _windowSizeLCS;
-	_windowSizeLCS *windowSizeLCS;
-
-	// @CTimer::m_snTimeInMilliseconds
 	uint32_t *CTimer__m_snTimeInMilliseconds;
+	int32_t *ScriptParams;
+	ptr *CTheScripts__pActiveScripts;
+	ptr (*CTheScripts__StartNewScript)(ptr ip);
+	int32_t *(*CRunningScript__GetPointerToScriptVariable)(ptr thiz, uint8_t type);
+	void (*CRunningScript__CollectParameters)(ptr thiz, int16_t count);
+	void (*CRunningScript__UpdateCompareFlag)(ptr thiz, bool flag);
+	int32_t (*OS_ScreenGetWidth)();
+	int32_t (*OS_ScreenGetHeight)();
 
-	// @ScriptParams
-	uint32_t *ScriptParams;
-	uint32_t *GetScriptParams() { return ScriptParams; }
+	int32_t *var(ptr handle) { return CRunningScript__GetPointerToScriptVariable(handle, 0); }
+	int32_t *params(ptr handle, int16_t count) { CRunningScript__CollectParameters(handle, count); return ScriptParams; }
 
-	// @CTheScripts::ScriptSpace, @CTheScripts::pActiveScripts
-	ptr CTheScripts__ScriptSpace, CTheScripts__pActiveScripts;
-	ptr *CTheScripts__ScriptSpace_LCS;
-
-	// @CTheScripts::StartNewScript
-	typedef ptr (*fn_CTheScripts__StartNewScript)(uint32_t);
-	fn_CTheScripts__StartNewScript CTheScripts__StartNewScript;
-
-	// @CRunningScript::GetPointerToScriptVariable SA
-	typedef ptr (*fn_SA_CRunningScript__GetPointerToScriptVariable)(ptr thiz, uint8_t);
-	fn_SA_CRunningScript__GetPointerToScriptVariable SA_CRunningScript__GetPointerToScriptVariable;
-
-	// @CRunningScript::GetPointerToScriptVariable VC3LCS
-	typedef ptr (*fn_VC3LCS_CRunningScript__GetPointerToScriptVariable)(ptr thiz, uint32_t *ip, uint8_t);
-	fn_VC3LCS_CRunningScript__GetPointerToScriptVariable VC3LCS_CRunningScript__GetPointerToScriptVariable;
-
-	ptr CRunningScript__GetPointerToScriptVariable(ptr thiz, uint8_t param)
+	// A 32-bit script value as an address: libGame.so offset when correct_ib, a 0DD0 label, or a low absolute address
+	ptr to_ptr(uint32_t addr, bool correct_ib)
 	{
-		switch (game)
-		{
-		case GTA3:
-		case GTAVC:
-			return VC3LCS_CRunningScript__GetPointerToScriptVariable(thiz, cast<uint32_t *>(thiz + 0x10), param);
-		case GTASA:
-			return SA_CRunningScript__GetPointerToScriptVariable(thiz, param);
-		case GTALCS:
-			return VC3LCS_CRunningScript__GetPointerToScriptVariable(thiz, cast<uint32_t *>(thiz + 0x18), param);
-		case GTAVCS:
-			return VC3LCS_CRunningScript__GetPointerToScriptVariable(thiz, cast<uint32_t *>(thiz + 0x10), param);
+		if (correct_ib) return cast<ptr>(image_base + addr);
+		if ((addr & kLabelTag) == kLabelTag && (addr & ~kLabelTag) < kScriptBufSize) return script_code_buf + (addr & ~kLabelTag);
+		return cast<ptr>(uintptr_t(addr));
+	}
 
+	void mem_write(ptr addr, const void *data, size_t size, bool protect)
+	{
+		if (protect)
+		{
+			uintptr_t page = uintptr_t(addr) & ~uintptr_t(PAGE_SIZE - 1);
+			mprotect(cast<void *>(page), uintptr_t(addr) + size - page, PROT_READ | PROT_WRITE | PROT_EXEC);
+		}
+		memcpy(addr, data, size);
+		__builtin___clear_cache(cast<char *>(addr), cast<char *>(addr + size));
+	}
+
+	void preload_script(std::string fname, const uint8_t *code, uint32_t code_size, bool is_invokable, uint32_t invokable_id)
+	{
+		if (code_size > kScriptBufSize - script_code_buf_offset)
+		{
+			utils::log("no room for script '%s' (%u bytes)", fname.c_str(), code_size);
+			return;
+		}
+		t_script *script = new t_script();
+		script->code = &script_code_buf[script_code_buf_offset];
+		script_code_buf_offset += (code_size + 3) & ~3u;
+		memcpy(script->code, code, code_size);
+		script->invokable_id = is_invokable ? invokable_id : -1;
+		script->name = fname;
+		script->code_size = code_size;
+		scripts.push_back(script);
+		if (is_invokable)
+			text::set_gxt_invokable_script_name(invokable_id, fname);
+	}
+
+	void preload_scripts()
+	{
+		std::vector<std::string> files;
+		utils::list_files_in_dir(storage_dir, files);
+		script_code_buf_offset = 0;
+		for (t_script *s : scripts)
+			delete s;
+		scripts.clear();
+		text::init();
+		ui::delete_menu();
+		preload_script("menu", sa_menu_script, sizeof(sa_menu_script), false, 0);
+		uint32_t invokable_count = 0;
+		for (const std::string &fname : files)
+		{
+			std::string ext = strutils::get_ext(fname);
+			bool is_invokable = ext == "csi";
+			if (ext == "csa" || is_invokable)
+			{
+				uint32_t code_size = 0;
+				uint8_t *code = utils::load_binary_file(storage_dir + fname, code_size);
+				if (!code || !code_size)
+				{
+					utils::log("can't read script '%s'", fname.c_str());
+					free(code);
+					continue;
+				}
+				preload_script(fname, code, code_size, is_invokable, invokable_count);
+				if (is_invokable)
+					invokable_count++;
+				free(code);
+				utils::log("script '%s' with size %u preloaded", fname.c_str(), code_size);
+			} else
+			if (ext == "fxt")
+			{
+				uint32_t size = 0;
+				LPSTR text_raw = cast<LPSTR>(utils::load_binary_file(storage_dir + fname, size));
+				if (text_raw && size)
+				{
+					std::string text(text_raw, size);
+					text::load_gxt_entries_from_text(&text[0], size);
+					utils::log("fxt '%s' loaded", fname.c_str());
+				} else
+					utils::log("can't read fxt '%s'", fname.c_str());
+				free(text_raw);
+			}
+		}
+		utils::log("total preloaded scripts %zu", scripts.size());
+	}
+
+	ptr start_script(t_script *script)
+	{
+		ptr handle = CTheScripts__StartNewScript(script->code);
+		// Labels in CLEO scripts are negative offsets from the base IP, which the game's own jumps already handle
+		field<ptr>(handle, SCRIPT_BASE_IP) = script->code;
+		strncpy(cast<char *>(handle + SCRIPT_NAME), script->name.c_str(), 7);
+		return handle;
+	}
+
+	void launch_scripts()
+	{
+		mutex_vars.clear();
+		for (t_script *script : scripts)
+		{
+			// .csi scripts start from the menu and don't wait
+			script->handle = script->invokable_id == -1 ? start_script(script) : NULL;
+			script->wait_passed = script->invokable_id != -1;
+			if (script->handle)
+				utils::log("started script '%s'", script->name.c_str());
 		}
 	}
 
-	// @CRunningScript::CollectParameters SA
-	typedef void (*fn_SA_CRunningScript__CollectParameters)(ptr thiz, uint32_t count);
-	fn_SA_CRunningScript__CollectParameters SA_CRunningScript__CollectParameters;
-
-	// @CRunningScript::CollectParameters VC3
-	typedef void (*fn_VC3_CRunningScript__CollectParameters)(ptr thiz, uint32_t *ip, uint32_t count);
-	fn_VC3_CRunningScript__CollectParameters VC3_CRunningScript__CollectParameters;
-
-	// @CRunningScript::CollectParameters LCS
-	typedef int (*fn_LCS_CRunningScript__CollectParameters)(ptr thiz, uint32_t *ip, uint32_t count, uint32_t *p);
-	fn_LCS_CRunningScript__CollectParameters LCS_CRunningScript__CollectParameters;
-
-	void CRunningScript__CollectParameters(ptr thiz, uint32_t count)
+	// CTheScripts::Save must not see our scripts: take them out of the active list and put them back after
+	void (*SA_CTheScripts__Save_)();
+	void SA_CTheScripts__Save()
 	{
-		switch (game)
+		ptr first = NULL;
+		for (ptr cur = *CTheScripts__pActiveScripts; cur; cur = field<ptr>(cur, SCRIPT_NEXT))
 		{
-		case GTA3:
-		case GTAVC:
-			VC3_CRunningScript__CollectParameters(thiz, cast<uint32_t *>(thiz + 0x10), count);
-			break;
-		case GTASA:
-			SA_CRunningScript__CollectParameters(thiz, count);
-			break;
-		case GTALCS:
-			LCS_CRunningScript__CollectParameters(thiz, cast<uint32_t *>(thiz + 0x18), count, ScriptParams);
-			break;
-		case GTAVCS:
-			LCS_CRunningScript__CollectParameters(thiz, cast<uint32_t *>(thiz + 0x10), count, ScriptParams);
-			break;
+			if (!get_script_using_handle(cur))
+			{
+				if (!first)
+					*CTheScripts__pActiveScripts = first = cur;
+				continue;
+			}
+			ptr prev = field<ptr>(cur, SCRIPT_PREV), next = field<ptr>(cur, SCRIPT_NEXT);
+			if (prev) field<ptr>(prev, SCRIPT_NEXT) = next;
+			if (next) field<ptr>(next, SCRIPT_PREV) = prev;
+		}
+		if (!first)
+			*CTheScripts__pActiveScripts = NULL;
+		SA_CTheScripts__Save_();
+		ptr last = *CTheScripts__pActiveScripts;
+		while (last && field<ptr>(last, SCRIPT_NEXT))
+			last = field<ptr>(last, SCRIPT_NEXT);
+		for (t_script *script : scripts)
+		{
+			if (!script->handle)
+				continue;
+			field<ptr>(script->handle, SCRIPT_PREV) = last;
+			field<ptr>(script->handle, SCRIPT_NEXT) = NULL;
+			if (last) field<ptr>(last, SCRIPT_NEXT) = script->handle;
+			else *CTheScripts__pActiveScripts = script->handle;
+			last = script->handle;
 		}
 	}
 
-	// @CRunningScript::UpdateCompareFlag
-	typedef void (*fn_CRunningScript__UpdateCompareFlag)(ptr thiz, bool flag);
-	fn_CRunningScript__UpdateCompareFlag CRunningScript__UpdateCompareFlag;
-
-	// inidcates when @CTheScripts::Load executing
 	bool bCTheScripts__Load = false;
 
-	// @CTheScripts::Load SA
-	// starts custom scripts after game loads saved scripts, custom scripts start in CTheScripts::Init must be disabled
-	typedef void (*fn_SA_CTheScripts__Load)();
-	fn_SA_CTheScripts__Load _SA_CTheScripts__Load, SA_CTheScripts__Load_;
+	void (*SA_CTheScripts__Load_)();
 	void SA_CTheScripts__Load()
 	{
-		utils::log("CTheScripts::Load()");
 		bCTheScripts__Load = true;
 		SA_CTheScripts__Load_();
 		bCTheScripts__Load = false;
@@ -240,26 +236,9 @@ namespace core
 		launch_scripts();
 	}
 
-	// @CTheScripts::Load VC3LCS
-	typedef void (*fn_VC3_CTheScripts__Load)(uint32_t, uint32_t);
-	fn_VC3_CTheScripts__Load _VC3_CTheScripts__Load, VC3_CTheScripts__Load_;
-	void VC3_CTheScripts__Load(uint32_t a, uint32_t b)
-	{
-		utils::log("CTheScripts::Load()");
-		bCTheScripts__Load = true;
-		VC3_CTheScripts__Load_(a, b);
-		bCTheScripts__Load = false;
-		preload_scripts();
-		launch_scripts();
-	}
-
-	// @CTheScripts::Init
-	// starts custom scripts after game loads scm
-	typedef void (*fn_CTheScripts__Init)();
-	fn_CTheScripts__Init _CTheScripts__Init, CTheScripts__Init_;
+	void (*CTheScripts__Init_)();
 	void CTheScripts__Init()
 	{
-		utils::log("CTheScripts::Init()");
 		CTheScripts__Init_();
 		if (!bCTheScripts__Load)
 		{
@@ -268,1466 +247,522 @@ namespace core
 		}
 	}
 
-	// @CTheScripts::Init LCS
-	typedef int32_t (*fn_LCS_CTheScripts__Init)(bool b);
-	fn_LCS_CTheScripts__Init _LCS_CTheScripts__Init, LCS_CTheScripts__Init_;
-	int32_t LCS_CTheScripts__Init(bool b)
-	{
-		/*typedef int32_t (*fn_LCS_CFileMgr__LoadFile)(const char *fname, uint8_t *buf, int32_t size, const char *mode);
-		fn_LCS_CFileMgr__LoadFile LoadFile = getsym<fn_LCS_CFileMgr__LoadFile>("_ZN8CFileMgr8LoadFileEPKcPhiS1_");
-		uint8_t *buf = (uint8_t *)malloc(1024 * 1024 * 4);
-		int32_t size = LoadFile("data/main.scm", buf, 1024 * 1024 * 4, "rb");
-		if (size > 0)
-		{
-			FILE *f = fopen("/sdcard/main.scm", "wb");
-			fwrite(buf, 1, size, f);
-			fclose(f);
-		}*/
-
-		utils::log("CTheScripts::Init()");
-		int32_t res = LCS_CTheScripts__Init_(b);
-		CTheScripts__ScriptSpace = *CTheScripts__ScriptSpace_LCS; // dynamic allocation
-		preload_scripts();
-		launch_scripts();
-		return res;
-	}
-
-	// @CTheScripts::Save SA
-	// removes custom scripts from active scripts list, calls save and adds custom scripts to active list
-	typedef void (*fn_SA_CTheScripts__Save)();
-	fn_SA_CTheScripts__Save _SA_CTheScripts__Save, SA_CTheScripts__Save_;
-	void SA_CTheScripts__Save()
-	{
-		utils::log("CTheScripts::Save()");
-		save_scripts();
-	}
-
-	// @CTheScripts::Save VC3LCS
-	typedef void (*fn_VC3LCS_CTheScripts__Save)(uint32_t, uint32_t);
-	fn_VC3LCS_CTheScripts__Save _VC3LCS_CTheScripts__Save, VC3LCS_CTheScripts__Save_;
-	void VC3LCS_CTheScripts__Save(uint32_t a, uint32_t b)
-	{
-		utils::log("CTheScripts::Save()");
-		save_scripts(a, b);
-	}
-
-	// @CRunningScript::ProcessOneCommand
-	// executes one opcode, returns true when thread switch should occure
-	typedef bool (*fn_CRunningScript__ProcessOneCommand)(ptr thiz);
-	fn_CRunningScript__ProcessOneCommand _CRunningScript__ProcessOneCommand, CRunningScript__ProcessOneCommand_;
-	bool CRunningScript__ProcessOneCommand(ptr thiz)
-	{
-		process_opcodes(thiz);
-		return true;
-	}
-
-	// @CText::Get
-	// gets gxt entry by name
 	ptr CTextHandle = NULL;
-	typedef uint16_t *(*fn_CText__Get)(ptr thiz, LPCSTR name);
-	fn_CText__Get _CText__Get, CText__Get_;
+	uint16_t *(*CText__Get_)(ptr thiz, LPCSTR name);
 	uint16_t *CText__Get(ptr thiz, LPCSTR name)
-	{		
-		//utils::log("CText::Get(): %s", name);
+	{
 		CTextHandle = thiz;
-		
 		uint16_t *e = text::get_gxt_entry(name);
 		return e ? e : CText__Get_(thiz, name);
 	}
 
 	uint16_t *GetGxtEntry(LPCSTR name, bool useCustom)
 	{
-		if (!CTextHandle || !name || !name[0] || (game == GTA3 && strlen(name) > 7))
+		if (!CTextHandle || !name || !name[0])
 			return NULL;
 		uint16_t *e = useCustom ? text::get_gxt_entry(name) : NULL;
 		return e ? e : CText__Get_(CTextHandle, name);
 	}
-	
-	// @AND_TouchEvent
-	typedef void (*fn_AND_TouchEvent)(e_touch, int32_t, int32_t, int32_t);
-	fn_AND_TouchEvent _AND_TouchEvent, AND_TouchEvent_;
-	void AND_TouchEvent(e_touch type, int32_t num, int32_t x, int32_t y)
+
+	void (*AND_TouchEvent_)(int32_t, int32_t, int32_t, int32_t);
+	void AND_TouchEvent(int32_t type, int32_t num, int32_t x, int32_t y)
 	{
-		uint32_t w = (game != GTALCS) ? windowSize->w : windowSizeLCS->w;
-		uint32_t h = (game != GTALCS) ? windowSize->h : windowSizeLCS->h;
-		touch::touch_event(type, num, x, y, w, h);
+		// 2.11 sends a finger's moves as more downs: only the first is the touch, the rest are holds
+		static bool down[10];
+		e_touch t = e_touch(type);
+		if (num >= 0 && num < 10)
+		{
+			if (t == TOUCH_DOWN && down[num]) t = TOUCH_HOLD;
+			down[num] = t == TOUCH_DOWN || t == TOUCH_HOLD;
+		}
+		int32_t w = OS_ScreenGetWidth(), h = OS_ScreenGetHeight();
+		if (w > 0 && h > 0)
+			touch::touch_event(t, num, x, y, w, h);
 		AND_TouchEvent_(type, num, x, y);
-	}
-
-	// @AND_KeyboardEvent
-	typedef void (*fn_AND_KeyboardEvent)(bool, int32_t, int32_t, bool);
-	fn_AND_KeyboardEvent _AND_KeyboardEvent, AND_KeyboardEvent_;
-	void AND_KeyboardEvent(bool pressed, int32_t id, int32_t a, bool isGamepad)
-	{
-		if (id == 8 && !isGamepad)
-			touch::menu_button_event(pressed);
-		AND_KeyboardEvent_(pressed, id, a, isGamepad);
-	}
-
-	// legacy external storage path
-	std::string get_storage_dir()
-	{
-	    char dir[1024];
-	    sprintf(dir, "%s/cleo/%s/", getenv("EXTERNAL_STORAGE"), select("iii", "vc", "sa", "lcs", ""));
-		return dir;
-	}
-
-	// @base::BcfOpen LCS
-	// workaround for wad archives
-	// always uses full file path
-	typedef void *(*fn_LCS_base_BcfOpen)(const char *, const char *, int32_t);
-	fn_LCS_base_BcfOpen _LCS_base_BcfOpen, LCS_base_BcfOpen_;
-	void *LCS_base_BcfOpen(const char *fname, const char *mode, int32_t attempts)
-	{
-		// make sure that file is being opened for reading
-		if (fname && mode && *mode == 'r')
-		{
-			// get file name on external storage
-			std::string name = get_storage_dir() + strutils::path_normalize(fname);
-			// if file exists then open it
-			FILE *f = fopen(name.c_str(), "rb");
-			if (f)
-			{
-				utils::log("file: %s => %s", fname, name.c_str());
-
-				typedef void *(*fn_alloc)(uint32_t size);
-				typedef void (*fn_file_ctr)(void *mem, void *fileimpl);
-				static fn_alloc lgMemMalloc = getsym<fn_alloc>("_Z11lgMemMallocj");
-				static fn_alloc operator_new = getsym<fn_alloc>("_Znwj");
-				static fn_file_ctr file_ctr = getsym<fn_file_ctr>("_ZN8Platform4FileC2EPNS_8FileImplE");
-
-				void *fileimpl = lgMemMalloc(24);
-				memset(fileimpl, 0, 24);
-				*cast<FILE **>(fileimpl) = f;
-				void *file = operator_new(8);
-				file_ctr(file, fileimpl);
-				return file;
-			}
-		}
-		return LCS_base_BcfOpen_(fname, mode, attempts);
-	}
-
-	// @OS_FileOpen III/VC/SA
-	// workaround for files in archives
-	typedef int32_t (*fn_OS_FileOpen)(int32_t, void **, char const*, int32_t);
-	fn_OS_FileOpen _OS_FileOpen, OS_FileOpen_;
-	int32_t OS_FileOpen(int32_t OSFileDataArea, void **handle, char const *fname, int32_t OSFileAccessType)
-	{
-		if (fname && strlen(fname) && fname[0] != '.' && OSFileDataArea == 0 &&
-				(OSFileAccessType == 0 || OSFileAccessType == 3))
-		{
-			// get file name on external storage
-			std::string name = get_storage_dir() + strutils::path_normalize(fname);
-			// if file exists then open it
-			FILE *f = fopen(name.c_str(), "rb");
-			if (f)
-			{
-				utils::log("file: %s => %s", fname, name.c_str());
-
-				// typedef void *(*fn_alloc)(uint32_t size);
-				// static fn_alloc operator_new = cast<fn_alloc>(dlsym((void *)-1, game == GTASA ? "_Znwj" : "malloc")); // getsym<fn_alloc>("_Znwj");
-				// utils::log("operator_new %X", operator_new);
-
-				void *h = malloc(8); // all 3 games use direct malloc from runtime
-				*cast<int32_t *>(h) = 1;
-				*cast<void **>(cast<uint32_t>(h) + 4) = f;
-
-				void *h2 = malloc(32); // operator_new(32);
-				memset(h2, 0, 32);
-				*cast<void **>(h2) = h;
-				*cast<int32_t *>(cast<uint32_t>(h2) + 24) = -1;
-
-				*handle = h2;
-
-				return 0;
-			}
-		}
-		return OS_FileOpen_(OSFileDataArea, handle, fname, OSFileAccessType);
-	}
-	
-	bool bActivityInit = false;
-
-	// reads package name, version, loads plugins, called once on activity init
-	void OnActivityInit(JNIEnv *env, jobject thiz)
-	{
-		if (bActivityInit)
-			return;
-		bActivityInit = true;
-
-		utils::log("OnActivityInit()");
-
-		jclass jcl_activity = env->GetObjectClass(thiz);
-
-		jmethodID jm_getPackageName = env->GetMethodID(jcl_activity, "getPackageName", "()Ljava/lang/String;");
-		jstring js_packageName = (jstring)env->CallObjectMethod(thiz, jm_getPackageName);
-		jboolean isCopy = false;
-		const char *str_package_name = env->GetStringUTFChars(js_packageName, &isCopy);
-		utils::log("package name %s", str_package_name);
-		package_name = str_package_name;
-
-		jmethodID jm_getPackageMgr = env->GetMethodID(jcl_activity, "getPackageManager", "()Landroid/content/pm/PackageManager;");
-		jobject jobj_packageMgr = env->CallObjectMethod(thiz, jm_getPackageMgr);
-		jclass jcl_packageMgr = env->GetObjectClass(jobj_packageMgr);
-		jmethodID jm_getPackageInfo = env->GetMethodID(jcl_packageMgr, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
-		jobject jobj_packageInfo = env->CallObjectMethod(jobj_packageMgr, jm_getPackageInfo, js_packageName, 0);
-		jclass jcl_packageInfo = env->GetObjectClass(jobj_packageInfo);
-
-		jstring js_versionName = (jstring)env->GetObjectField(jobj_packageInfo, env->GetFieldID(jcl_packageInfo, "versionName", "Ljava/lang/String;"));
-		isCopy = false;
-		const char *str_version_name = env->GetStringUTFChars(js_versionName, &isCopy);
-		utils::log("package version name %s", str_version_name);
-		package_version_name = str_version_name;
-
-		package_version_code = env->GetIntField(jobj_packageInfo, env->GetFieldID(jcl_packageInfo, "versionCode", "I"));
-		utils::log("package version code %d", package_version_code);
-
-		jmethodID jm_getDir = env->GetMethodID(jcl_activity, "getDir", "(Ljava/lang/String;I)Ljava/io/File;");
-		jobject jobj_dir = (jobject)env->CallObjectMethod(thiz, jm_getDir, env->NewStringUTF("cleoplugins"), 0);
-		jclass jcl_file = env->GetObjectClass(jobj_dir);
-		jmethodID jm_getAbsolutePath = env->GetMethodID(jcl_file, "getAbsolutePath", "()Ljava/lang/String;");
-		jstring js_path = (jstring)env->CallObjectMethod(jobj_dir, jm_getAbsolutePath);
-		isCopy = false;
-		const char *str_cleoplugins = env->GetStringUTFChars(js_path, &isCopy);
-		utils::log("dirname %s", str_cleoplugins);
-
-		plugins::init(get_storage_dir(), str_cleoplugins);
-	}
-
-	// @com/nvidia/devtech/NvEventQueueActivity init III/VC/SA
-	typedef jboolean (*fn_NvEventQueueActivity_init)(JNIEnv *, jobject, jboolean);
-	fn_NvEventQueueActivity_init _NvEventQueueActivity_init, NvEventQueueActivity_init_;
-	jboolean NvEventQueueActivity_init(JNIEnv *env, jobject thiz, jboolean param)
-	{
-		if (!bActivityInit)
-			OnActivityInit(env, thiz);
-		return NvEventQueueActivity_init_(env, thiz, param);
-	}
-
-	// @callVoid(char const*, char const*, _jobject *) LCS
-	typedef void (*fn_LCS_callVoid)(const char *, const char *, jobject);
-	fn_LCS_callVoid _LCS_callVoid, LCS_callVoid_;
-	void LCS_callVoid(const char *classname, const char *funcname, jobject thiz)
-	{
-		LCS_callVoid_(classname, funcname, thiz);
-		if (!bActivityInit && funcname && !strcmp(funcname, "launchMainGame"))
-		{
-			typedef JNIEnv *(*fn_getJNIEnv)();
-			static fn_getJNIEnv getJNIEnv = getsym<fn_getJNIEnv>("_Z9getJNIEnvv");
-			OnActivityInit(getJNIEnv(), thiz);
-		}
-	}
-	
-	uint32_t VC3LCS_CRunningScript__ProcessOneCommand_call_1,
-			 VC3LCS_CRunningScript__ProcessOneCommand_call_2,
-			 SA_CRunningScript__ProcessOneCommand_call,
-			 SA_CRunningScript__ProcessOneCommand_call_end,
-			 VC3SA_NvEventQueueActivity__init_ptr;
-
-	bool init_pattern()
-	{
-		#define PATTERN_NOT_FOUND {	utils::log("required pattern %d not found!", __LINE__); return false; }
-		#define FIND_PATTERN(...) if (!__FindPatternAddress(addr, __VA_ARGS__)) PATTERN_NOT_FOUND;
-		
-		uint32_t addr;
-
-		// CRunningScript__ProcessOneCommand
-		switch (game)
-		{
-		case GTA3:
-			FIND_PATTERN("20 46 ?? ?? ?? ?? 00 28 FA D0");	// 1.4, 1.6, 1.8
-			VC3LCS_CRunningScript__ProcessOneCommand_call_1 = addr + 2;
-			break;
-		case GTAVC:
-			FIND_PATTERN("20 46 ?? ?? ?? ?? 00 28 ?? ?? 20 46 ?? ?? ?? ?? 00 28 F5 D0");	// 1.03, 1.06, 1.09
-			VC3LCS_CRunningScript__ProcessOneCommand_call_1 = addr + 2;
-			VC3LCS_CRunningScript__ProcessOneCommand_call_2 = addr + 12;
-			break;
-		case GTASA:
-			if (game_ver < VER_GTASA_2_00_OR_HIGHER)
-			{
-				FIND_PATTERN("20 46 ?? ?? ?? ?? 00 28 FA D0");	// 1.00 - 1.08
-				SA_CRunningScript__ProcessOneCommand_call = addr + 2;
-			} else
-			{
-				FIND_PATTERN("28 88 32 46 01 30 28 80");	// 2.00
-				SA_CRunningScript__ProcessOneCommand_call = addr; // call is inlined -> replaced in fixes
-
-				FIND_PATTERN("90 47 00 28 ?? D0 00 20");	// 2.00
-				SA_CRunningScript__ProcessOneCommand_call_end = addr + 2; // CMP R0, #0; BEQ byte(??)
-
-				if (!(SA_CRunningScript__ProcessOneCommand_call < SA_CRunningScript__ProcessOneCommand_call_end &&
-					  SA_CRunningScript__ProcessOneCommand_call + 96 > SA_CRunningScript__ProcessOneCommand_call_end))
-						  PATTERN_NOT_FOUND;
-			}
-			break;
-		case GTALCS:
-			FIND_PATTERN("04 00 A0 E1 ?? ?? ?? EB 00 00 50 E3 FB FF FF 0A");
-			VC3LCS_CRunningScript__ProcessOneCommand_call_1 = addr + 4;
-			break;
-		}
-		
-		//NvEventQueueActivity__init
-		if (game == GTA3 || game == GTAVC || game == GTASA)
-		{
-			ptr NVImeClosed = getsym<ptr>("_Z11NVImeClosedv");
-			ptr separators = getsym<ptr>("separators");				// GTA3 < 1.8, GTAVC < 1.09, GTASA < 2.00
-			ptr APKFile_vtbl = getsym<ptr>("_ZTV7APKFile");			// GTA3 1.8, GTAVC 1.09, GTASA 2.00
-			if (!NVImeClosed || !(separators || APKFile_vtbl))
-				PATTERN_NOT_FOUND;
-			ptr search_to[] = { APKFile_vtbl, separators };
-			ptr ime_ptr = NULL;
-			for (int i = 0; i < 2 && !ime_ptr; i++)
-				if (search_to[i])
-					for (ptr addr = search_to[i] - 256; addr < search_to[i] && !ime_ptr; addr += 4)
-						if (*cast<ptr *>(addr) == NVImeClosed)
-							ime_ptr = addr;
-			if (!ime_ptr)
-				PATTERN_NOT_FOUND;
-			ptr init_ptr = NULL;
-			JNINativeMethod *method = cast<JNINativeMethod *>(ime_ptr - sizeof(const char *) * 2);
-			for (int i = 0; i < 16 && !init_ptr; i++, method--)
-				if (method->name && !strcmp(method->name, "init"))
-					init_ptr = cast<ptr>(method) + sizeof(const char *) * 2;
-			if (!init_ptr)
-				PATTERN_NOT_FOUND;
-			VC3SA_NvEventQueueActivity__init_ptr = cast<uint32_t>(init_ptr);
-		}
-		
-		return true;
-	}
-	
-	void init_fixes()
-	{
-		if (game_ver == VER_GTASA_1_06 ||
-			game_ver == VER_GTASA_1_05_GER ||
-			game_ver == VER_GTASA_1_07 ||
-			game_ver == VER_GTASA_1_08 )
-		{
-			// switch related offset commands in functions that will be hooked
-			// VMOV.I32        Q8, #0x80
-			// LDR.W           R3, =(_GLOBAL_OFFSET_TABLE_ - 0x2E54CA)
-			uint8_t arr[] = {0xC0, 0xEF, 0x50, 0x00, 0xDF, 0xF8, 0x20, 0x38};			
-			memutils::mem_write_arr(cast<ptr>(_CTheScripts__Init) - 1, arr, sizeof(arr), true);
-		}
-
-		if (game_ver == VER_GTASA_2_00_OR_HIGHER)
-		{
-			// CRunningScript::Process -> build a call to CRunningScript::ProcessOneCommand instead of inlined function
-			for (uint32_t addr = SA_CRunningScript__ProcessOneCommand_call; addr < SA_CRunningScript__ProcessOneCommand_call_end; addr += 2)
-			{
-				// nops
-				uint8_t arr[] = { 0xC0, 0x46 };
-				memutils::mem_write_arr(cast<ptr>(addr), arr, sizeof(arr), true);
-			}
-			// MOV R0, R4
-			uint8_t arr[] = { 0x20, 0x46 };
-			memutils::mem_write_arr(cast<ptr>(SA_CRunningScript__ProcessOneCommand_call), arr, sizeof(arr), true);
-			SA_CRunningScript__ProcessOneCommand_call += 2;
-		}
-	}
-
-	bool init_code()
-	{
-		if (!init_pattern())
-			return false;
-		
-		if (game == GTA3 || game == GTAVC || game == GTASA)
-		{
-			// common names
-			windowSize = getsym<_windowSize *>("windowSize");
-			ScriptParams = getsym<uint32_t *>("ScriptParams");
-			CTimer__m_snTimeInMilliseconds = getsym<uint32_t *>("_ZN6CTimer22m_snTimeInMillisecondsE");
-			CTheScripts__ScriptSpace = getsym<ptr>("_ZN11CTheScripts11ScriptSpaceE");
-			CTheScripts__pActiveScripts = getsym<ptr>("_ZN11CTheScripts14pActiveScriptsE");
-			CRunningScript__UpdateCompareFlag = getsym<fn_CRunningScript__UpdateCompareFlag>("_ZN14CRunningScript17UpdateCompareFlagEh");
-			_CTheScripts__Init = getsym<fn_CTheScripts__Init>("_ZN11CTheScripts4InitEv"); //
-			_CRunningScript__ProcessOneCommand = getsym<fn_CRunningScript__ProcessOneCommand>("_ZN14CRunningScript17ProcessOneCommandEv"); //
-			_AND_TouchEvent = getsym<fn_AND_TouchEvent>("_Z14AND_TouchEventiiii");
-			_AND_KeyboardEvent = getsym<fn_AND_KeyboardEvent>("_Z17AND_KeyboardEventbiib");
-			_OS_FileOpen = getsym<fn_OS_FileOpen>("_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType");
-
-			// game specific names and hooks
-			switch (game)
-			{
-			case GTA3:
-				CTheScripts__StartNewScript = getsym<fn_CTheScripts__StartNewScript>("_ZN11CTheScripts14StartNewScriptEi");
-				VC3LCS_CRunningScript__GetPointerToScriptVariable = getsym<fn_VC3LCS_CRunningScript__GetPointerToScriptVariable>("_ZN14CRunningScript26GetPointerToScriptVariableEPjh");
-				VC3_CRunningScript__CollectParameters = getsym<fn_VC3_CRunningScript__CollectParameters>("_ZN14CRunningScript17CollectParametersEPjs");
-				//_NvFOpen = getsym<fn_NvFOpen>("_Z7NvFOpenPKcS0_bb");
-				_CText__Get = getsym<fn_CText__Get>("_ZN9CKeyArray6SearchEPKc");
-				_VC3_CTheScripts__Load = getsym<fn_VC3_CTheScripts__Load>("_ZN11CTheScripts14LoadAllScriptsEPhj");
-				_VC3LCS_CTheScripts__Save = getsym<fn_VC3LCS_CTheScripts__Save>("_ZN11CTheScripts14SaveAllScriptsEPhPj");
-				armhook::hook_thumb_func(_VC3_CTheScripts__Load, 4, VC3_CTheScripts__Load, &VC3_CTheScripts__Load_);
-				armhook::hook_thumb_func(_VC3LCS_CTheScripts__Save, 4, VC3LCS_CTheScripts__Save, &VC3LCS_CTheScripts__Save_);
-				CRunningScript__ProcessOneCommand_ = _CRunningScript__ProcessOneCommand;
-				armhook::replace_thumb_call(VC3LCS_CRunningScript__ProcessOneCommand_call_1, CRunningScript__ProcessOneCommand);
-				break;
-			case GTAVC:
-				CTheScripts__StartNewScript = getsym<fn_CTheScripts__StartNewScript>("_ZN11CTheScripts14StartNewScriptEi");
-				VC3LCS_CRunningScript__GetPointerToScriptVariable = getsym<fn_VC3LCS_CRunningScript__GetPointerToScriptVariable>("_ZN14CRunningScript26GetPointerToScriptVariableEPjh");
-				VC3_CRunningScript__CollectParameters = getsym<fn_VC3_CRunningScript__CollectParameters>("_ZN14CRunningScript17CollectParametersEPjs");
-				//_NvFOpen = getsym<fn_NvFOpen>("NvFOpen"); if (!_NvFOpen) _NvFOpen = getsym<fn_NvFOpen>("_Z7NvFOpenPKcS0_bb");
-				_CText__Get = getsym<fn_CText__Get>("_ZN5CText3GetEPKc");
-				_VC3_CTheScripts__Load = getsym<fn_VC3_CTheScripts__Load>("_ZN11CTheScripts14LoadAllScriptsEPhj");
-				_VC3LCS_CTheScripts__Save = getsym<fn_VC3LCS_CTheScripts__Save>("_ZN11CTheScripts14SaveAllScriptsEPhPj");
-				armhook::hook_thumb_func(_VC3_CTheScripts__Load, 4, VC3_CTheScripts__Load, &VC3_CTheScripts__Load_);
-				armhook::hook_thumb_func(_VC3LCS_CTheScripts__Save, 4, VC3LCS_CTheScripts__Save, &VC3LCS_CTheScripts__Save_);
-				CRunningScript__ProcessOneCommand_ = _CRunningScript__ProcessOneCommand;
-				armhook::replace_thumb_call(VC3LCS_CRunningScript__ProcessOneCommand_call_1, CRunningScript__ProcessOneCommand);
-				armhook::replace_thumb_call(VC3LCS_CRunningScript__ProcessOneCommand_call_2, CRunningScript__ProcessOneCommand);
-				break;
-			case GTASA:
-				CTheScripts__StartNewScript = getsym<fn_CTheScripts__StartNewScript>("_ZN11CTheScripts14StartNewScriptEPh");
-				SA_CRunningScript__GetPointerToScriptVariable = getsym<fn_SA_CRunningScript__GetPointerToScriptVariable>("_ZN14CRunningScript26GetPointerToScriptVariableEh");
-				SA_CRunningScript__CollectParameters = getsym<fn_SA_CRunningScript__CollectParameters>("_ZN14CRunningScript17CollectParametersEs");
-				_CText__Get = getsym<fn_CText__Get>("_ZN5CText3GetEPKc");
-				_SA_CTheScripts__Load = getsym<fn_SA_CTheScripts__Load>("_ZN11CTheScripts4LoadEv");
-				_SA_CTheScripts__Save = getsym<fn_SA_CTheScripts__Save>("_ZN11CTheScripts4SaveEv");
-
-				init_fixes();
-
-				armhook::hook_thumb_func(_SA_CTheScripts__Load, 4, SA_CTheScripts__Load, &SA_CTheScripts__Load_);
-				armhook::hook_thumb_func(_SA_CTheScripts__Save, 4, SA_CTheScripts__Save, &SA_CTheScripts__Save_);
-				CRunningScript__ProcessOneCommand_ = _CRunningScript__ProcessOneCommand;
-				armhook::replace_thumb_call(SA_CRunningScript__ProcessOneCommand_call, CRunningScript__ProcessOneCommand);
-
-				break;
-			}
-
-			// common hooks
-			armhook::hook_thumb_func(_CTheScripts__Init, 4, CTheScripts__Init, &CTheScripts__Init_);
-			armhook::hook_thumb_func(_CText__Get, 4, CText__Get, &CText__Get_);
-			armhook::hook_thumb_func(_AND_TouchEvent, 4, AND_TouchEvent, &AND_TouchEvent_);
-			armhook::hook_thumb_func(_AND_KeyboardEvent, 4, AND_KeyboardEvent, &AND_KeyboardEvent_);
-			armhook::hook_thumb_func(_OS_FileOpen, 4, OS_FileOpen, &OS_FileOpen_);
-
-			NvEventQueueActivity_init_ = *cast<fn_NvEventQueueActivity_init *>(VC3SA_NvEventQueueActivity__init_ptr);
-			void *func_ptr = cast<void *>(&NvEventQueueActivity_init);
-			memutils::mem_write_arr(cast<ptr>(VC3SA_NvEventQueueActivity__init_ptr), cast<ptr>(&func_ptr), 4, true);
-		} else
-		if (game == GTALCS)
-		{
-			ScriptParams = getsym<uint32_t *>("ScriptParams");
-			CTimer__m_snTimeInMilliseconds = getsym<uint32_t *>("_ZN6CTimer22m_snTimeInMillisecondsE");
-			CTheScripts__ScriptSpace_LCS = getsym<ptr*>("_ZN11CTheScripts11ScriptSpaceE");
-			CTheScripts__pActiveScripts = getsym<ptr>("_ZN11CTheScripts14pActiveScriptsE");
-			CTheScripts__StartNewScript = getsym<fn_CTheScripts__StartNewScript>("_ZN11CTheScripts14StartNewScriptEi");
-			_CRunningScript__ProcessOneCommand = getsym<fn_CRunningScript__ProcessOneCommand>("_ZN14CRunningScript17ProcessOneCommandEv"); //
-			_AND_TouchEvent = getsym<fn_AND_TouchEvent>("_Z14AND_TouchEventiiii");
-			_CText__Get = getsym<fn_CText__Get>("_ZN5CText3GetEPKc");
-			_LCS_base_BcfOpen = getsym<fn_LCS_base_BcfOpen>("_ZN4base7BcfOpenEPKcS1_i");
-			_LCS_callVoid = getsym<fn_LCS_callVoid>("_Z8callVoidPKcS0_P8_jobject");
-			VC3LCS_CRunningScript__GetPointerToScriptVariable = getsym<fn_VC3LCS_CRunningScript__GetPointerToScriptVariable>("_ZN14CRunningScript26GetPointerToScriptVariableEPjh");
-			_VC3LCS_CTheScripts__Save = getsym<fn_VC3LCS_CTheScripts__Save>("_ZN11CTheScripts14SaveAllScriptsEPhPj");
-			windowSizeLCS = getsym<_windowSizeLCS *>("Height");
-			LCS_CRunningScript__CollectParameters = getsym<fn_LCS_CRunningScript__CollectParameters>("_ZN14CRunningScript17CollectParametersEPjiPi");
-			_LCS_CTheScripts__Init = getsym<fn_LCS_CTheScripts__Init>("_ZN11CTheScripts4InitEb"); //
-			
-			// lcs calls CTheScripts::Load() inside of CTheScripts::Init()
-			armhook::hook_arm_func(_VC3LCS_CTheScripts__Save, 4, VC3LCS_CTheScripts__Save, &VC3LCS_CTheScripts__Save_);
-			CRunningScript__ProcessOneCommand_ = _CRunningScript__ProcessOneCommand;
-			armhook::replace_arm_call(VC3LCS_CRunningScript__ProcessOneCommand_call_1, CRunningScript__ProcessOneCommand);
-			armhook::hook_arm_func(_LCS_CTheScripts__Init, 4, LCS_CTheScripts__Init, &LCS_CTheScripts__Init_);
-			armhook::hook_arm_func(_CText__Get, 4, CText__Get, &CText__Get_);
-			armhook::hook_arm_func(_AND_TouchEvent, 4, AND_TouchEvent, &AND_TouchEvent_);			
-			armhook::hook_arm_func(_LCS_base_BcfOpen, 4, LCS_base_BcfOpen, &LCS_base_BcfOpen_);
-			armhook::hook_arm_func(_LCS_callVoid, 4, LCS_callVoid, &LCS_callVoid_);
-		}
-		
-		return true;
-	}
-
-	// calls all initializers
-	void initialize()
-	{
-		mutex::init();
-
-		utils::log(VERSION_STR);
-		utils::log("initialize start");
-
-		// resolve main game lib
-		if (libres::init(game, image_base))
-		{
-			utils::log("game's (index %d) main library resolved (image base 0x%08X)", game, image_base);
-		} else 
-		{
-			utils::log("initialize failed - can't resolve game's main library");
-			return;
-		}
-		
-		// get game version, it is detected using difference between few exported funcs
-		uint32_t func1 = getsym<uint32_t>("GetJavaVM"),
-				 func2 = getsym<uint32_t>("crc32"),
-				 func3 = getsym<uint32_t>("_Z14GxtCharToAsciiPth"),
-				 func4 = getsym<uint32_t>("_Z14GetHeightScalev"); // LCS
-
-		if (func1 && func2 && func2 - func1 == 0x0034016C - 0x001AA900)	game_ver = VER_GTA3_1_4;		else
-		if (func1 && func2 && func1 - func2 == 0x003100D4 - 0x002BF7C8)	game_ver = VER_GTAVC_1_03;		else
-		if (func1 && func3 && func3 - func1 == 0x00491D68 - 0x00218EA0)	game_ver = VER_GTASA_1_00;		else
-		if (func1 && func3 && func3 - func1 == 0x00491E48 - 0x00218E28)	game_ver = VER_GTASA_1_02;		else
-		if (func1 && func3 && func3 - func1 == 0x00491C30 - 0x00218DD8)	game_ver = VER_GTASA_1_03;		else
-		if (func1 && func3 && func3 - func1 == 0x00490E18 - 0x00214694)	game_ver = VER_GTASA_1_05;		else
-		if (func1 && func3 && func3 - func1 == 0x004D4F38 - 0x0023D35C)	game_ver = VER_GTASA_1_06;		else
-		if (func1 && func3 && func3 - func1 == 0x004D4FD8 - 0x0023D38C)	game_ver = VER_GTASA_1_05_GER;	else
-		if (func1 && func3 && func3 - func1 == 0x004D53E0 - 0x0023D5FC)	game_ver = VER_GTASA_1_07;		else
-		if (func1 && func2 && func2 - func1 == 0x00257760 - 0x000DAA54)	game_ver = VER_GTA3_1_6;		else
-		if (func1 && func2 && func1 - func2 == 0x002FC87C - 0x002A58EC)	game_ver = VER_GTAVC_1_06;		else
-		if (func1 && func3 && func3 - func1 == 0x004D31A8 - 0x0023B3B4)	game_ver = VER_GTASA_1_08;		else
-		if (func2 && func4 && func2 - func4 == 0x005EC04C - 0x0022B4D4) game_ver = VER_GTALCS_2_2;		// ARM
-
-		if (game_ver == VER_NONE)
-			game_ver = game == GTA3   ? VER_GTA3_1_8_OR_HIGHER   :
-					   game == GTAVC  ? VER_GTAVC_1_09_OR_HIGHER :
-					   game == GTASA  ? VER_GTASA_2_00_OR_HIGHER :
-					   game == GTALCS ? VER_GTALCS_2_4_OR_HIGHER : VER_NONE;
-
-		// print game version
-		utils::log("game ver: %s", str_game_version[game_ver]);
-		
-		// init armhook
-		if (game == GTALCS)
-			armhook::init(getsym<uint8_t *>("_Z9decodePNGRSt6vectorIhSaIhEERmS3_PKhjb"), 8096); // ARM
-		else
-			armhook::init(getsym<uint8_t *>("_Z10EnumStringj") - 1, 8096);
-
-		// init code
-		if (init_code())
-		{
-			utils::log("code initialized");
-		} else
-		{
-			utils::log("initialize failed - can't initialize code");
-			return;
-		}
-
-		// init ui code
-		ui::init();
-		utils::log("ui code initialized");
-
-		// init text
-		text::init();
-
-		utils::log("initialize success");
-	}
-
-	// script code buf
-	uint8_t script_code_buf[2*1024*1024];
-	uint32_t script_code_buf_offset = 0;
-	
-	// copies script to the buf and adds it to the list
-	void preload_script(std::string fname, const uint8_t *code, uint32_t code_size, bool is_invokable, uint32_t invokable_id)
-	{
-		// copy script to the script code buf
-		if (game == GTALCS || game == GTAVCS) // has to be fixed in SB
-		{
-			if (code_size >= 8)
-			{
-				uint64_t pad;
-				memcpy(&pad, code, sizeof(pad));
-				if (!pad)
-				{
-					code += 8;
-					code_size -= 8;
-				}
-			}
-		}
-		uint8_t *script_code;
-		script_code = &script_code_buf[script_code_buf_offset];
-		script_code_buf_offset += code_size;
-		memcpy(script_code, code, code_size);
-
-		// fill script desc and add it to the scripts arr
-		t_script *script = new t_script();
-		script->invokable_id = is_invokable ? invokable_id : -1;
-		script->name = fname;
-		script->code = script_code;
-		script->code_size = code_size;
-		script->offset = game == GTASA ? cast<uint32_t>(script->code) : cast<uint32_t>(script->code) - cast<uint32_t>(CTheScripts__ScriptSpace);
-		scripts.push_back(script);
-
-		// set invokable script name for menu
-		if (is_invokable)
-			text::set_gxt_invokable_script_name(invokable_id, fname);
-	}
-
-	// preloads scripts at start
-	void preload_scripts()
-	{
-		// external storage dir
-		std::string dir = get_storage_dir();
-		// enum files in data dir
-	    std::vector<std::string> files;
-	    utils::list_files_in_dir(dir, files);
-	    // clear scripts
-	    script_code_buf_offset = 0;
-		for (int i = 0; i < scripts.size(); i++)
-		{
-		    delete scripts[i];
-		}
-		scripts.clear();
-		// init gxt entries
-		text::init();
-		// delete menu ui
-		ui::delete_menu();
-		// init script menu for sa
-		switch (game)
-		{
-		    case GTA3:
-				preload_script("menu", gta3_menu_script, sizeof(gta3_menu_script), false, 0);
-				break;
-			case GTAVC:
-				preload_script("menu", gtavc_menu_script, sizeof(gtavc_menu_script), false, 0);
-				break;
-			case GTASA:
-				preload_script("menu", sa_menu_script, sizeof(sa_menu_script), false, 0);
-				break;
-			case GTALCS:
-				preload_script("menu", lcs_menu_script, sizeof(lcs_menu_script), false, 0);
-				break;
-		}
-		// check all found files
-		uint32_t invokable_count = 0;
-		for (int32_t i = 0; i < files.size(); i++)
-		{
-			// if file has needed extension then this is the script
-			std::string fname = files.at(i);
-			std::string ext = strutils::get_ext(fname);
-			bool is_invokable = ext == "csi";
-			if (ext == "csa" || is_invokable)
-			{
-				// preload script
-				uint32_t code_size = 0;
-				uint8_t *code = utils::load_binary_file(dir + fname, code_size);
-				if (!code || !code_size)
-				{
-				    utils::log("can't read script '%s'", fname.c_str());
-				    continue;
-				}
-				preload_script(fname, code, code_size, is_invokable, invokable_count);
-				if (is_invokable)
-				    invokable_count++;
-				free(code);
-				utils::log("script '%s' with size %d preloaded", fname.c_str(), code_size);
-			} else
-			if (ext == "fxt")
-			{
-				// load fxt
-				uint32_t size = 0;
-				LPSTR text_raw = cast<LPSTR>(utils::load_binary_file(dir + fname, size));
-				if (!text_raw || !size)
-				{
-				    utils::log("can't read fxt '%s'", fname.c_str());
-				    continue;
-				}
-				LPSTR text = cast<LPSTR>(malloc(size + 1));
-				memcpy(text, text_raw, size);
-				text[size] = 0;
-				text::load_gxt_entries_from_text(text, size);
-				free(text);
-				free(text_raw);
-				utils::log("fxt '%s' loaded", fname.c_str());
-			}
-		}
-		utils::log("total preloaded scripts %d", scripts.size());
-	}
-
-	// launches custom scripts
-	void launch_scripts()
-	{
-		utils::log("launch_scripts start");
-		mutex_vars.clear();
-		for (int32_t i = 0; i < scripts.size(); i++)
-		{
-			t_script *script = scripts[i];
-			// only normal custom scripts start here
-			if (script->invokable_id == -1)
-			{
-				utils::log("starting script '%s'", script->name.c_str());
-				script->handle = CTheScripts__StartNewScript(script->offset);
-				script->wait_passed = false;
-			} else // invokable scripts start by special opcode and don't require wait
-			{
-				script->handle = NULL;
-				script->wait_passed = true;
-			}
-		}
-		utils::log("launch_scripts success");
-	}
-
-	void save_scripts(uint32_t a, uint32_t b)
-	{
-		utils::log("save_scripts start");
-
-		struct t_linked_script
-		{
-			t_linked_script *next;
-			t_linked_script *prev;
-			char *get_name()
-			{
-				return cast<char *>(cast<ptr>(this) + select(8, 8, 8, 16, 0x20F));
-			}
-		};
-
-		ptr game_active_scripts = CTheScripts__pActiveScripts;
-
-		t_linked_script *curActiveScript, *firstActiveScript = NULL;
-
-		curActiveScript = *cast<t_linked_script **>(game_active_scripts);
-		while (curActiveScript)
-		{
-			bool orig = get_script_using_handle(cast<ptr>(curActiveScript)) == NULL;
-			if (orig)
-			{
-				if (!firstActiveScript)
-				{
-					firstActiveScript = curActiveScript;
-					*cast<t_linked_script **>(game_active_scripts) = firstActiveScript;
-				}
-			} else
-			{
-				utils::log("skipping '%.8s'", curActiveScript->get_name());
-				if (curActiveScript->prev)
-					curActiveScript->prev->next = curActiveScript->next;
-				if (curActiveScript->next)
-					curActiveScript->next->prev = curActiveScript->prev;
-			}
-			curActiveScript = curActiveScript->next;
-		}
-
-		if (game == GTASA)
-			SA_CTheScripts__Save_();
-		else
-			VC3LCS_CTheScripts__Save_(a, b);
-
-		// find last active
-		curActiveScript = *cast<t_linked_script **>(game_active_scripts);
-		while (curActiveScript->next)
-			curActiveScript = curActiveScript->next;
-
-		for (int32_t i = 0; i < scripts.size(); i++)
-		{
-			if (!scripts[i]->handle)
-				continue;
-			curActiveScript->next = cast<t_linked_script *>(scripts[i]->handle);
-			curActiveScript->next->prev = curActiveScript;
-			curActiveScript->next->next = NULL;
-			curActiveScript = curActiveScript->next;
-		}
-
-		utils::log("save_scripts success");
-	}
-
-	ptr get_real_code_ptr(uint32_t ip)
-	{
-		if (game != GTASA) ip += cast<uint32_t>(CTheScripts__ScriptSpace);
-		return cast<ptr>(ip);
-	}
-
-	uint32_t get_ip_using_real_code_ptr(ptr realPtr)
-	{
-		if (game != GTASA) realPtr -= cast<uint32_t>(CTheScripts__ScriptSpace);
-		return cast<uint32_t>(realPtr);
-	}
-
-	ptr get_real_label_ptr(ptr handle, uint32_t offset)
-	{
-		if (t_script *script = get_script_using_handle(handle))
-		{
-			int32_t offset_signed = *cast<int32_t *>(&offset);
-			offset = (offset_signed >= 0) ? (cast<uint32_t>(script->code) + offset_signed) : (cast<uint32_t>(script->code) - offset_signed);
-			return cast<ptr>(offset);
-		}
-		return NULL;
 	}
 
 	bool read_str_8byte(ptr handle, std::string &str)
 	{
-		uint32_t *p_ip = cast<uint32_t *>(handle + select(0x10, 0x10, 0x14, 0x18, 0x10));
-		ptr code = get_real_code_ptr(*p_ip);
-		str.clear();
-		if (game != GTAVCS)
-		{
-			str.append(cast<const char *>(code));
-			*p_ip += 8;
-		} else
-		{
-			if (*code != 0x0A)
-				return false;
-			str.append(cast<const char *>(code + 1));
-			*p_ip += str.size() + 2;
-		}
+		ptr &ip = field<ptr>(handle, SCRIPT_IP);
+		str.assign(cast<const char *>(ip), strnlen(cast<const char *>(ip), 8));
+		ip += 8;
 		return true;
 	}
 
-	bool read_str_long(ptr handle, std::string &str)
-	{
-		uint32_t *p_ip = cast<uint32_t *>(handle + select(0x10, 0x10, 0x14, 0x18, 0x10));
-		ptr code = get_real_code_ptr(*p_ip);
-		if (*code != select(0x0E, 0x0E, 0x0E, 0x6B, 0x6B))
-			return false;
-		str.clear();
-		str.append(cast<const char *>(code + 2), *(code + 1));
-		*p_ip += *(code + 1) + 2;
-		return true;
-	}
+	bool custom_opcode(t_script &script, uint16_t op);
 
-	// implements custom opcodes
-	bool custom_opcode(t_script& script, uint16_t op);
-	// processes opcodes until opcode after which CRunningScript switch occures
-	void process_opcodes(ptr handle)
+	// Every script command goes through here (Process's inlined copy of this is redirected to it in init_code)
+	bool (*CRunningScript__ProcessOneCommand_)(ptr thiz);
+	bool CRunningScript__ProcessOneCommand(ptr handle)
 	{
-		// check if this thread handle is from our script
-		bool handle_found = false;
-		bool wait_passed = false;
-		uint8_t *code = NULL;
-		std::string name;
+		ptr base = field<ptr>(handle, SCRIPT_BASE_IP);
+		if (base < script_code_buf || base >= script_code_buf + kScriptBufSize)
+			return CRunningScript__ProcessOneCommand_(handle);
 		t_script *script = get_script_using_handle(handle);
-		if (script)
+		if (!script)
+			return CRunningScript__ProcessOneCommand_(handle);
+		// after the start custom scripts are idle for a few seconds
+		if (!script->wait_passed)
 		{
-			code = script->code;
-			name = script->name;
-			wait_passed = script->wait_passed;
-			handle_found = true;
-		}
-
-		//utils::log("%u handle_found %X %d", utils::get_tick_count(), handle, handle_found);
-
-		// after the start custom scripts must be idle for a few seconds
-		if (handle_found && !wait_passed)
-		{
-			uint32_t wait_time = (game == GTASA) ? 3000 : 2000;
-			setfield<uint32_t>(handle, select(0x7C, 0x7C, 0xEC, 0x210, 0x200), *CTimer__m_snTimeInMilliseconds + wait_time);
+			field<uint32_t>(handle, SCRIPT_WAKE_TIME) = *CTimer__m_snTimeInMilliseconds + 3000;
 			script->wait_passed = true;
-			return;
+			return true;
 		}
-
-		// opcodes to replace
-		uint16_t OP_J = 2,
-				 OP_JT = 0x4C,
-				 OP_JF = 0x4D,
-				 OP_CALL = 0x50,
-				 OP_RET = 0x51,
-				 OP_KEY = 0xE1,
-				 OP_NOT_KEY = 0x80E1,
-				 OP_ENDTHREAD = 0x4E,
-				 OP_ENDCUSTOMTHREAD = 0x05DC;
-				 
-		bool result;
-		do
+		const uint16_t OP_KEY = 0xE1, OP_NOT_KEY = 0x80E1, OP_ENDTHREAD = 0x4E, OP_ENDCUSTOMTHREAD = 0x05DC;
+		ptr &ip = field<ptr>(handle, SCRIPT_IP);
+		uint16_t op = *cast<uint16_t *>(ip);
+		// 00E1 with the touch point form reads the screen zones
+		if ((op == OP_KEY || op == OP_NOT_KEY) && *cast<uint16_t *>(ip + 2) == 0x304 && ip[4] == 0x04)
 		{
-			ptr ip = getfield<ptr>(handle, select(0x10, 0x10, 0x14, 0x18, 0x10)); // ip, for SA is absolute ptr
-			//utils::log("%s %08X %08X %08X", __FUNCTION__, handle, ip + cast<uint32_t>(CTheScripts__ScriptSpace), CTheScripts__ScriptSpace);
-			if (game != GTASA) ip += cast<uint32_t>(CTheScripts__ScriptSpace);
+			field<uint8_t>(handle, SCRIPT_NOT_FLAG) = op == OP_NOT_KEY;
+			CRunningScript__UpdateCompareFlag(handle, touch::point_touched(ip[5]));
+			ip += 6;
+			return false;
+		}
+		// the script's handle stays ours, so a .csi can be started again
+		if (op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD)
+		{
+			utils::log("terminating script '%s'", script->name.c_str());
+			field<uint32_t>(handle, SCRIPT_WAKE_TIME) = 0xFFFFFFFF;
+			return true;
+		}
+		ip += 2;
+		if (custom_opcode(*script, op))
+			return false;
+		ip -= 2;
+		return CRunningScript__ProcessOneCommand_(handle);
+	}
 
-			bool cond = getfield<uint8_t>(handle, select(0x78, 0x79, 0xE5, 0x20D, 0x209)) != 0; // thread if cond
-
-			uint16_t op = *cast<uint16_t *>(ip);
-
-			if (handle_found)
-			{
-				//utils::log("%s %X %X op %04X", cast<char *>(handle + select(8, 8, 8, 16, 0x20F)), handle, ip - code, op);
-				bool check_touch_point = (game != GTALCS) && (game != GTAVCS) &&
-										 (op == OP_KEY || op == OP_NOT_KEY) &&
-										 (*cast<uint16_t *>(ip + 2) == 0x304) &&
-										 (*cast<uint8_t *>(ip + 4) == 0x04);
-				if (check_touch_point)
-				{
-					// param
-					uint8_t p = *cast<uint8_t *>(ip + 5);
-					bool cond = touch::point_touched(p);
-					// set compare flag inversion state by opcode
-					setfield<uint8_t>(handle, select(0x82, 0x82, 0xF2, 0, 0), (op == OP_NOT_KEY) ? 1 : 0);
-					// put result in a script thread structure
-					CRunningScript__UpdateCompareFlag(handle, cond);
-					// set thread ip
-					ip += 6;
-					if (game != GTASA) ip -= cast<uint32_t>(CTheScripts__ScriptSpace);
-					setfield<ptr>(handle, select(0x10, 0x10, 0x14, 0, 0), ip);
-					result = false;
-				} else
-				if (op == OP_J || op == OP_JT || op == OP_JF || op == OP_CALL)
-				{
-					// move to opcode param
-					ip += 2;
-					// check param type
-					if (!(*ip == 1 || ((game == GTALCS || game == GTAVCS) && *ip == 6)))
-					{
-						utils::log("wrong param type in '%s' at %d, terminating", name.c_str(), ip - code);
-						exit(1);
-					}
-					ip++;
-					// read offset as int
-					int32_t offset_signed = *cast<int32_t *>(ip);
-					ip += 4;
-					// calc offset from ScriptSpace
-					uint32_t offset = (offset_signed >= 0) ? (cast<uint32_t>(code) + offset_signed) : (cast<uint32_t>(code) - offset_signed);
-					// OP_CALL saves thread ip on call stack
-					if (op == OP_CALL)
-					{
-						//utils::log("OP_CALL");
-						uint16_t si = getfield<uint16_t>(handle, select(0x2C, 0x2C, 0x38, 0x5C, 0x204));
-						setfield<uint16_t>(handle, select(0x2C, 0x2C, 0x38, 0x5C, 0x204), si + 1);
-						ptr vc3_ip = ip - cast<uint32_t>(CTheScripts__ScriptSpace);
-						//utils::log("OP_CALL ret ip %X %X si %d", vc3_ip, ip, si);
-						setfield<ptr>(handle, select(0x14, 0x14, 0x18, 0x1C, 0x14) + si * sizeof(uint32_t), select(vc3_ip, vc3_ip, ip, vc3_ip, vc3_ip));
-					}
-					// set new ip
-					if ((op == OP_J) || (op == OP_CALL) || (op == OP_JT && cond) || (op == OP_JF && !cond))
-						ip = cast<ptr>(offset);
-					// set thread ip
-					if (game != GTASA) ip -= cast<uint32_t>(CTheScripts__ScriptSpace);
-					setfield<ptr>(handle, select(0x10, 0x10, 0x14, 0x18, 0x10), ip);
-					result = false;
-				} else
-				if (op == OP_RET) // lcs uses it for ret from funcs as well, so let's replace it
-				{					
-					uint16_t si = getfield<uint16_t>(handle, select(0x2C, 0x2C, 0x38, 0x5C, 0x204)) - 1;
-					setfield<ptr>(handle, select(0x10, 0x10, 0x14, 0x18, 0x10),
-							getfield<ptr>(handle, select(0x14, 0x14, 0x18, 0x1C, 0x14) + si * sizeof(uint32_t)));
-					setfield<uint16_t>(handle, select(0x2C, 0x2C, 0x38, 0x5C, 0x204), si);
-					//utils::log("OP_RET ret ip %X si %d", getfield<ptr>(handle, select(0x10, 0x10, 0x14, 0x18)), si);
-					result = false;
-				} else
-				if (op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD)
-				{
-					// replacement for thread end opcodes
-					utils::log("terminating script '%s'", name.c_str());
-					setfield<uint32_t>(handle, select(0x7C, 0x7C, 0xEC, 0x210, 0x200), 0xFFFFFFFF); // wait time
-					result = true;
-				} else
-				{
-					ptr *p_ip = cast<ptr*>(handle + select(0x10, 0x10, 0x14, 0x18, 0x10));
-					*p_ip += 2;
-					if (custom_opcode(*script, op) || plugins::handle_opcode(script->handle, cast<uint32_t *>(p_ip), op))
-					{
-						result = false;
-					} else
-					{
-						*p_ip -= 2;
-						result = CRunningScript__ProcessOneCommand_(handle);
-					}
-				}
-			} else
-				result = CRunningScript__ProcessOneCommand_(handle);
-
-		} while (!result);
+	// "AB ?? CD" in libGame.so's code; index picks the match
+	ptr find_pattern(const char *pattern, uint32_t index)
+	{
+		std::vector<int> bytes;
+		for (const char *p = pattern; *p; )
+		{
+			if (*p == ' ') { p++; continue; }
+			if (p[0] == '?') { bytes.push_back(-1); p += p[1] == '?' ? 2 : 1; continue; }
+			char *end;
+			bytes.push_back(int(strtoul(std::string(p, 2).c_str(), &end, 16)));
+			p += p[1] ? 2 : 1;
+		}
+		if (bytes.empty() || !exec_start)
+			return NULL;
+		for (size_t i = 0; i + bytes.size() <= exec_size; i++)
+		{
+			size_t j = 0;
+			while (j < bytes.size() && (bytes[j] < 0 || exec_start[i + j] == bytes[j]))
+				j++;
+			if (j == bytes.size() && index-- == 0)
+				return exec_start + i;
+		}
+		return NULL;
 	}
 
 	bool custom_opcode(t_script &script, uint16_t op)
 	{
-		const uint16_t OP_GET_LABEL_ADDR = 0x0DD0,
-					   OP_GET_FUNC_ADDR_CSTR = 0x0DD1,
-					   OP_CONTEXT_CALL = 0x0DD2,
-					   OP_CONTEXT_SET_REG = 0x0DD3,
-					   OP_CONTEXT_GET_REG = 0x0DD4,
-					   OP_GET_PLATFORM = 0x0DD5,
-					   OP_GET_GAME_VER = 0x0DD6,
-					   OP_GET_IMAGE_BASE = 0x0DD7,
-					   OP_READ_MEM = 0x0DD8,
-					   OP_WRITE_MEM = 0x0DD9,
-					   OP_SEARCH_MEM = 0x0DDA,
-					   OP_GET_GAME_VER_EX = 0x0DDB,
-					   OP_SET_MUTEX_VAR = 0x0DDC,
-					   OP_GET_MUTEX_VAR = 0x0DDD,
-					   OP_CALL_FUNCTION = 0x0DDE,
-					   OP_GET_TOUCH_POINT_STATE = 0x0DE0,
-					   OP_GET_TOUCH_SLIDE_STATE = 0x0DE1,
-					   OP_GET_MENU_BUTTON_STATE = 0x0DE2,
-					   OP_GET_MENU_BUTTON_PRESSED = 0x0DE3,
-					   OP_GET_PSP_CONTROL_STATE = 0x0DE4,
-					   OP_GET_PSP_CONTROL_PRESSED = 0x0DE5,
-					   OP_INVOKABLE_SCRIPT_STATS = 0x0DEE,
-					   OP_START_INVOKABLE_SCRIPT = 0x0DEF,
-					   OP_SHOW_MENU_OPEN_ARROW = 0x0DF0,
-					   OP_HIDE_MENU_OPEN_ARROW = 0x0DF1,
-					   OP_CREATE_MENU = 0x0DF2,
-					   OP_DELETE_MENU = 0x0DF3,
-					   OP_GET_MENU_TOUCHED_ITEM_INDEX = 0x0DF4,
-					   OP_SET_MENU_ACTIVE_ITEM_INDEX = 0x0DF5,
-					   OP_GET_MENU_ACTIVE_ITEM_INDEX = 0x0DF6;
-
+		ptr h = script.handle;
 		switch (op)
 		{
-		case OP_GET_LABEL_ADDR:
+		case 0x0DD0: // get_label_addr: tagged, so script variables can hold it
 		{
-			//utils::log("OP_GET_LABEL_ADDR");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t offset = ScriptParams[0];
-			int32_t  offset_signed = *cast<int32_t *>(&offset);
-			offset = (offset_signed >= 0) ? (cast<uint32_t>(script.code) + offset_signed) : (cast<uint32_t>(script.code) - offset_signed);
-			*v = offset;
+			int32_t *v = var(h);
+			int32_t offset = params(h, 1)[0];
+			ptr label = offset >= 0 ? script.code + offset : script.code - offset;
+			*v = int32_t(kLabelTag | uint32_t(label - script_code_buf));
 			return true;
 		}
-		case OP_GET_FUNC_ADDR_CSTR:
+		case 0x0DD1: // get_func_addr_by_cstr_name: offset from libGame.so, use it with correct_ib
 		{
-			//utils::log("OP_GET_FUNC_ADDR_CSTR");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);			
-			LPSTR func_name = cast<LPSTR>(ScriptParams[0]);
-			*v = getsym<uint32_t>(func_name);
-			//utils::log("func '%s' addr is 0x%X", func_name, *v);
+			int32_t *v = var(h);
+			LPCSTR name = cast<LPCSTR>(to_ptr(params(h, 1)[0], false));
+			void *sym = xdl_sym(game, name, NULL);
+			if (!sym) sym = xdl_dsym(game, name, NULL);
+			*v = sym ? int32_t(uintptr_t(sym) - image_base) : 0;
 			return true;
 		}
-		case OP_CONTEXT_CALL:
+		case 0x0DD2: // context_call_func: the address is an offset from libGame.so
 		{
-			//utils::log("OP_CONTEXT_CALL");
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t func = ScriptParams[0];
-			//utils::log("call func 0x%x", func);
-			asm_call(script.context, func);
+			uint32_t func = params(h, 1)[0];
+			typedef uint64_t (*fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+			uint32_t *c = script.context;
+			c[0] = uint32_t(cast<fn>(image_base + func)(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]));
 			return true;
 		}
-		case OP_CONTEXT_SET_REG:
+		case 0x0DD3: // context_set_reg
 		{
-			//utils::log("OP_CONTEXT_SET_REG");
-			CRunningScript__CollectParameters(script.handle, 2);
-			uint32_t reg = ScriptParams[0];
-			uint32_t val = ScriptParams[1];
-			script.context[reg] = val;
+			int32_t *p = params(h, 2);
+			if (uint32_t(p[0]) < 32) script.context[p[0]] = p[1];
 			return true;
 		}
-		case OP_CONTEXT_GET_REG:
+		case 0x0DD4: // context_get_reg
 		{
-			//utils::log("OP_CONTEXT_GET_REG");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t reg = ScriptParams[0];
-			*v = script.context[reg];
+			int32_t *v = var(h);
+			uint32_t reg = params(h, 1)[0];
+			*v = reg < 32 ? script.context[reg] : 0;
 			return true;
 		}
-		case OP_GET_PLATFORM:
+		case 0x0DD5: *var(h) = 1; return true;							// get_platform: Android
+		case 0x0DD6: *var(h) = VER_GTASA_2_00_OR_HIGHER; return true;	// get_game_version
+		case 0x0DD7: *var(h) = 0; return true;							// get_image_base: 64-bit, use correct_ib instead
+		case 0x0DD8: // read_mem
 		{
-			//utils::log("OP_GET_PLATFORM");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*v = 1;
-			return true;
-		}
-		case OP_GET_GAME_VER:
-		{
-			//utils::log("OP_GET_GAME_VER");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*v = game_ver;
-			return true;
-		}
-		case OP_GET_IMAGE_BASE:
-		{
-			//utils::log("OP_GET_IMAGE_BASE");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*v = image_base;
-			return true;
-		}
-		case OP_READ_MEM:
-		{
-			//utils::log("OP_READ_MEM");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 3);
-			uint32_t addr = ScriptParams[0];
-			uint32_t size = ScriptParams[1];
-			uint32_t correct_ib = ScriptParams[2];
-			if (correct_ib)
-				addr += image_base;
+			int32_t *v = var(h);
+			int32_t *p = params(h, 3);
 			*v = 0;
-			memcpy(v, cast<const void *>(addr), size);
+			memcpy(v, to_ptr(p[0], p[2]), std::min<uint32_t>(p[1], 4));
 			return true;
 		}
-		case OP_WRITE_MEM:
+		case 0x0DD9: // write_mem
 		{
-			//utils::log("OP_WRITE_MEM");
-			CRunningScript__CollectParameters(script.handle, 5);
-			uint32_t addr = ScriptParams[0];
-			uint32_t val = ScriptParams[1];
-			uint32_t size = ScriptParams[2];
-			uint32_t correct_ib = ScriptParams[3];
-			uint32_t protect = ScriptParams[4];
-			if (correct_ib)
-				addr += image_base;
-			memutils::mem_write_arr(cast<uint8_t *>(addr), cast<uint8_t *>(&val), size, protect);
+			int32_t *p = params(h, 5);
+			int32_t val = p[1];
+			mem_write(to_ptr(p[0], p[3]), &val, std::min<uint32_t>(p[2], 4), p[4]);
 			return true;
 		}
-		case OP_SEARCH_MEM:
+		case 0x0DDA: // search_mem: offset from libGame.so
 		{
-			//utils::log("OP_SEARCH_MEM");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 2);
-			LPSTR pattern = cast<LPSTR>(ScriptParams[0]);
-			uint32_t index = ScriptParams[1];			
-			if (!__FindPatternAddressCompact(*v, pattern, index))
-				*v = 0;
-			//utils::log("pattern '%s' index %d addr is 0x%X", pattern, index, *v);
+			int32_t *v = var(h);
+			int32_t *p = params(h, 2);
+			ptr found = find_pattern(cast<LPCSTR>(to_ptr(p[0], false)), p[1]);
+			*v = found ? int32_t(found - cast<ptr>(image_base)) : 0;
 			return true;
 		}
-		case OP_GET_GAME_VER_EX:
+		case 0x0DDB: // get_game_version_ex
 		{
-			//utils::log("OP_GET_GAME_VER_EX");
-			uint32_t *id = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			uint32_t *ver = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			uint32_t *ver_code = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*id = strutils::str_hash(package_name);
-			*ver = strutils::str_hash(package_version_name);
-			*ver_code = package_version_code;
+			int32_t *id = var(h), *ver = var(h), *code = var(h);
+			char package[256] = {};
+			if (FILE *f = fopen("/proc/self/cmdline", "rb")) { fread(package, 1, sizeof(package) - 1, f); fclose(f); }
+			*id = strutils::str_hash(package);
+			*ver = strutils::str_hash(kVersionName);
+			*code = kVersionCode;
 			return true;
 		}
-		case OP_SET_MUTEX_VAR:
+		case 0x0DDC: // set_mutex_var
 		{
-			//utils::log("OP_SET_MUTEX_VAR");
-			CRunningScript__CollectParameters(script.handle, 2);
-			uint32_t id = ScriptParams[0];
-			uint32_t v = ScriptParams[1];
-			if (mutex_vars.size())
-				for (int32_t i = 0; i < mutex_vars.size(); i++)
-					if (mutex_vars.at(i).id == id)
-					{
-						mutex_vars.at(i).value = v;
-						return true;
-					}
-			t_mutex_var mv;
-			mv.id = id;
-			mv.value = v;
-			mutex_vars.push_back(mv);
+			int32_t *p = params(h, 2);
+			for (t_mutex_var &mv : mutex_vars)
+				if (mv.id == uint32_t(p[0])) { mv.value = p[1]; return true; }
+			mutex_vars.push_back({ uint32_t(p[0]), uint32_t(p[1]) });
 			return true;
 		}
-		case OP_GET_MUTEX_VAR:
+		case 0x0DDD: // get_mutex_var
 		{
-			//utils::log("OP_GET_MUTEX_VAR");
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t id = ScriptParams[0];
+			int32_t *v = var(h);
+			uint32_t id = params(h, 1)[0];
 			*v = 0;
-			if (mutex_vars.size())
-				for (int32_t i = 0; i < mutex_vars.size(); i++)
-					if (mutex_vars.at(i).id == id)
-					{
-						*v = mutex_vars.at(i).value;
-						break;
-					}
+			for (t_mutex_var &mv : mutex_vars)
+				if (mv.id == id) { *v = mv.value; break; }
 			return true;
 		}
-		case OP_CALL_FUNCTION:
+		case 0x0DDE: // call_func: "i" and "ref" go in x0-x7, "f" in s0-s7
 		{
-			//utils::log("OP_CALL_FUNCTION");
-			CRunningScript__CollectParameters(script.handle, 2);
-			uint32_t addr = ScriptParams[0];
-			uint32_t add_ib = ScriptParams[1];
-			if (add_ib) addr += image_base;
-
-			uint32_t params_a[32]; // any
-			memset(params_a, 0, sizeof(params_a));
-
-			int params_i_count = 0;
-			int params_f_count = 0;
-			int params_a_count = 0;
-
-			void *res_ptr = NULL;			
-
+			int32_t *p = params(h, 2);
+			uintptr_t addr = uint32_t(p[0]) + (p[1] ? image_base : 0);
+			uint64_t ints[8] = {};
+			float floats[8] = {};
+			int ni = 0, nf = 0;
+			int32_t *res = NULL;
+			bool res_float = false;
 			while (true)
-			{				
-				// see if this is opcode param list end
-				uint32_t *p_ip = cast<uint32_t *>(script.handle + select(0x10, 0x10, 0x14, 0x18, 0x10));
-				ptr code = get_real_code_ptr(*p_ip);
-				if (*code == 0)
-				{
-					*p_ip += 1;
-					break;
-				}
-
-				// read string type
+			{
+				ptr &ip = field<ptr>(h, SCRIPT_IP);
+				if (*ip == 0) { ip++; break; }
 				std::string str;
-				if (!read_str_8byte(script.handle, str))
-				{
-					utils::log("func call param type has to be 8byte string");
-					exit(1);
-				}
+				read_str_8byte(h, str);
 				str = strutils::str_to_lower(str);
-
-				// param type enum
-				enum eParamType
+				if (str == "i" || str == "ref")
 				{
-					ptNone,
-					ptInt,
-					ptFloat
-				};
-
-				// parse param
-				eParamType pt = ptNone;
-				uint32_t int_val = 0;
-				float float_val = 0.0f;
-				if (str == "i")
-				{
-					CRunningScript__CollectParameters(script.handle, 1);
-					int_val = ScriptParams[0];
-					pt = ptInt;
+					uint64_t v = str == "i" ? uint64_t(uint32_t(params(h, 1)[0])) : uint64_t(uintptr_t(var(h)));
+					if (ni == 8) { utils::log("call_func: more than 8 int params"); exit(1); }
+					ints[ni++] = v;
 				} else
 				if (str == "f")
 				{
-					CRunningScript__CollectParameters(script.handle, 1);
-					float_val = *cast<float *>(&ScriptParams[0]);
-					pt = ptFloat;
+					if (nf == 8) { utils::log("call_func: more than 8 float params"); exit(1); }
+					memcpy(&floats[nf++], &params(h, 1)[0], 4);
 				} else
-				if (str == "ref")
+				if (str == "resi" || str == "resf")
 				{
-					int_val = cast<uint32_t>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-					pt = ptInt;
-				} else
-				if (str == "resi")
-				{
-					res_ptr = CRunningScript__GetPointerToScriptVariable(script.handle, 0);
-				} else
-				if (str == "resf")
-				{
-					res_ptr = CRunningScript__GetPointerToScriptVariable(script.handle, 0);
+					res = var(h);
+					res_float = str == "resf";
 				} else
 				{
-					utils::log("func call has unknown param type '%s'", str.c_str());
+					utils::log("call_func: unknown param type '%s'", str.c_str());
 					exit(1);
 				}
-
-				// if this is a func param then put it into one of the func param arrays
-				if (pt != ptNone)
-				{
-					// verify func param limit
-					if (params_i_count + params_f_count + params_a_count == 32)
-					{
-						utils::log("func call has more than 32 params");
-						exit(1);
-					}
-					params_a[params_a_count++] = (pt == ptInt ? int_val : *cast<uint32_t *>(&float_val));
-				}
 			}
-			
-			typedef uint32_t (*func_t)(
-				uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-				uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, 
-				uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, 
-				uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
-			);
-			uint32_t res = cast<func_t>(addr)(
-				params_a[0],  params_a[1],  params_a[2],  params_a[3],  params_a[4],  params_a[5],  params_a[6],  params_a[7], 
-				params_a[8],  params_a[9],  params_a[10], params_a[11], params_a[12], params_a[13], params_a[14], params_a[15], 
-				params_a[16], params_a[17],	params_a[18], params_a[19], params_a[20], params_a[21], params_a[22], params_a[23],
-				params_a[24], params_a[25], params_a[26], params_a[27], params_a[28], params_a[29], params_a[30], params_a[31]
-			);
-			if (res_ptr)
-				*cast<uint32_t *>(res_ptr) = res;
-			
-			return true;
-		}
-		case OP_GET_TOUCH_POINT_STATE:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 2);
-			uint32_t p = ScriptParams[0];
-			uint32_t mintime = ScriptParams[1];
-			*v = (touch::point_touched_timed(p, mintime)) ? 1 : 0;
-			return true;
-		}
-		case OP_GET_TOUCH_SLIDE_STATE:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 4);
-			uint32_t p_from = ScriptParams[0];
-			uint32_t p_to = ScriptParams[1];
-			uint32_t mintime = ScriptParams[2];
-			uint32_t maxtime = ScriptParams[3];
-			*v = (touch::point_slide_done(p_from, p_to, mintime, maxtime)) ? 1 : 0;
-			return true;
-		}
-		case OP_GET_MENU_BUTTON_STATE:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*v = (touch::menu_button_pressed()) ? 1 : 0;
-			return true;
-		}
-		case OP_GET_MENU_BUTTON_PRESSED:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t mintime = ScriptParams[0];
-			*v = (touch::menu_button_pressed_timed(mintime)) ? 1 : 0;
-			return true;
-		}
-		case OP_GET_PSP_CONTROL_STATE:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			*v = 0;
-			return true;
-		}
-		case OP_GET_PSP_CONTROL_PRESSED:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 2);
-			*v = 0;
-			return true;
-		}
-		case OP_INVOKABLE_SCRIPT_STATS:
-		{
-			uint32_t inv_count = 0;
-			if (scripts.size())
-				for (int32_t i = 0; i < scripts.size(); i++)
-					if (scripts[i]->invokable_id != -1)
-						inv_count++;
-			uint32_t *p_count = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			uint32_t *p_page_count = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*p_count = inv_count;
-			*p_page_count = inv_count / 12 + 1;
-			return true;
-		}
-		case OP_START_INVOKABLE_SCRIPT:
-		{
-			uint32_t *v = cast<uint32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t id = ScriptParams[0];
-			if (scripts.size())
+			#define ARGS ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7], \
+						 floats[0], floats[1], floats[2], floats[3], floats[4], floats[5], floats[6], floats[7]
+			typedef uint64_t (*fn_i)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+									 float, float, float, float, float, float, float, float);
+			typedef float (*fn_f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+								  float, float, float, float, float, float, float, float);
+			if (res_float)
 			{
-				for (int32_t i = 0; i < scripts.size(); i++)
+				float r = cast<fn_f>(addr)(ARGS);
+				memcpy(res, &r, 4);
+			} else
+			{
+				uint64_t r = cast<fn_i>(addr)(ARGS);
+				if (res) *res = int32_t(r);
+			}
+			#undef ARGS
+			return true;
+		}
+		case 0x0DE0: // get_touch_point_state
+		{
+			int32_t *v = var(h);
+			int32_t *p = params(h, 2);
+			*v = touch::point_touched_timed(p[0], p[1]);
+			return true;
+		}
+		case 0x0DE1: // get_touch_slide_state
+		{
+			int32_t *v = var(h);
+			int32_t *p = params(h, 4);
+			*v = touch::point_slide_done(p[0], p[1], p[2], p[3]);
+			return true;
+		}
+		case 0x0DE2: *var(h) = touch::menu_button_pressed(); return true;
+		case 0x0DE3:
+		{
+			int32_t *v = var(h);
+			*v = touch::menu_button_pressed_timed(params(h, 1)[0]);
+			return true;
+		}
+		case 0x0DE4: { int32_t *v = var(h); params(h, 1); *v = 0; return true; } // PSP controls
+		case 0x0DE5: { int32_t *v = var(h); params(h, 2); *v = 0; return true; }
+		case 0x0DEE: // invokable_script_stats
+		{
+			int32_t count = 0;
+			for (t_script *s : scripts)
+				if (s->invokable_id != -1)
+					count++;
+			int32_t *p_count = var(h), *p_page_count = var(h);
+			*p_count = count;
+			*p_page_count = count / 12 + 1;
+			return true;
+		}
+		case 0x0DEF: // start_invokable_script
+		{
+			int32_t *v = var(h);
+			int32_t id = params(h, 1)[0];
+			for (t_script *s : scripts)
+			{
+				if (s->invokable_id != id)
+					continue;
+				if (!s->handle)
 				{
-					t_script *script = scripts[i];
-					if (script->invokable_id == id)
-					{
-						// if script isn't started before
-						if (script->handle == NULL)
-						{
-							utils::log("starting invokable script '%s'", script->name.c_str());
-							script->handle = CTheScripts__StartNewScript(script->offset);
-							*v = 0;
-							return true;
-						}
-						// if script started before and already finished
-						uint32_t wait_time = getfield<uint32_t>(script->handle, select(0x7C, 0x7C, 0xEC, 0x210, 0x200));
-						if (wait_time == 0xFFFFFFFF)
-						{
-							utils::log("restarting invokable script '%s'", script->name.c_str());
-							// set start ip
-							uint32_t *p_ip = cast<uint32_t *>(script->handle + select(0x10, 0x10, 0x14, 0x18, 0x10));
-							*p_ip = script->offset;
-							// remove wait
-							setfield<uint32_t>(script->handle, select(0x7C, 0x7C, 0xEC, 0x210, 0x200), 0);
-							*v = 1;
-							return true;
-						}
-						// script is running
-						utils::log("invokable script '%s' already running", script->name.c_str());
-						*v = 2;
-						return true;
-					}
+					utils::log("starting invokable script '%s'", s->name.c_str());
+					s->handle = start_script(s);
+					*v = 0;
+				} else
+				if (field<uint32_t>(s->handle, SCRIPT_WAKE_TIME) == 0xFFFFFFFF)
+				{
+					utils::log("restarting invokable script '%s'", s->name.c_str());
+					field<ptr>(s->handle, SCRIPT_IP) = s->code;
+					field<uint32_t>(s->handle, SCRIPT_WAKE_TIME) = 0;
+					*v = 1;
+				} else
+				{
+					utils::log("invokable script '%s' already running", s->name.c_str());
+					*v = 2;
 				}
+				return true;
 			}
 			utils::log("invokable script %d not found", id);
 			*v = -1;
 			return true;
 		}
-		case OP_SHOW_MENU_OPEN_ARROW:
+		case 0x0DF0: ui::show_arrow(); return true;
+		case 0x0DF1: ui::hide_arrow(); return true;
+		case 0x0DF2: // create_menu
 		{
-		    ui::show_arrow();
-			return true;
-		}
-		case OP_HIDE_MENU_OPEN_ARROW:
-		{
-		    ui::hide_arrow();
-			return true;
-		}
-		case OP_CREATE_MENU:
-		{
-			CRunningScript__CollectParameters(script.handle, 2);
-			uint32_t addr = ScriptParams[0];
-			uint32_t item_count = ScriptParams[1];
-			// read flags
-			uint8_t flags = *cast<uint8_t *>(addr);
-			bool bItemsUseGxt = flags & 1;
-			bool bGxtTrimToFit = (flags & 2) != 0;
-			uint32_t maxItemStrSize = bGxtTrimToFit ? select(20, 20, 20, 18, 19) : 0;
-			addr += 4;
-			// read title
-			std::string title;
-			while (*cast<char *>(addr))
-			{
-				title += *cast<char *>(addr);
-				addr++;
-			}
-			addr++;
-			// read close button title
-			std::string titleclose;
-			while (*cast<char *>(addr))
-			{
-				titleclose += *cast<char *>(addr);
-				addr++;
-			}
-			addr++;
-			// read items
+			int32_t *p = params(h, 2);
+			LPCSTR data = cast<LPCSTR>(to_ptr(p[0], false));
+			uint32_t item_count = p[1];
+			uint8_t flags = data[0];
+			bool bItemsUseGxt = flags & 1, bGxtTrimToFit = flags & 2;
+			const uint32_t maxItemStrSize = bGxtTrimToFit ? 20 : 0;
+			data += 4;
+			std::string title = data;
+			data += title.size() + 1;
+			std::string titleclose = data;
+			data += titleclose.size() + 1;
 			std::vector<wide_string> items;
-			while (*cast<char *>(addr) && item_count)
+			while (*data && item_count)
 			{
-				// read item
-				std::string a_item;
-				wide_string w_item;				
-				while (*cast<char *>(addr))
-				{
-					a_item += *cast<char *>(addr);
-					w_item += *cast<char *>(addr);
-					addr++;
-				}
-				addr++;
-				bool bGxtEntryExists = false;
+				std::string a_item = data;
+				data += a_item.size() + 1;
+				wide_string w_item = strutils::wstr_from_ansi(a_item.c_str());
 				if (bItemsUseGxt)
-				{
 					if (uint16_t *wstr = GetGxtEntry(a_item.c_str(), true))
-					{
-						std::string str = strutils::ansi_from_wstr(wstr);
-						if (str.size())
+						if (wstr[0])
 						{
-							if (game == GTA3)
-							{
-								if (!strstr(str.c_str(), "missing"))
-								{
-									bGxtEntryExists = true;
-									w_item = wstr;									
-								}
-							} else
-							{
-								bGxtEntryExists = true;
-								w_item = wstr;
-							}
+							w_item = wstr;
+							if (maxItemStrSize && w_item.size() > maxItemStrSize)
+								w_item.erase(maxItemStrSize);
 						}
-					}
-				}
-				if (bGxtEntryExists && maxItemStrSize && w_item.size() > maxItemStrSize)
-					w_item.erase(maxItemStrSize);
 				items.push_back(w_item);
 				item_count--;
 			}
-			// create menu
 			ui::create_menu(title, titleclose, items);
 			return true;
 		}
-		case OP_DELETE_MENU:
+		case 0x0DF3: ui::delete_menu(); return true;
+		case 0x0DF4: // get_menu_touched_item_index
 		{
-			ui::delete_menu();
+			int32_t *v = var(h);
+			*v = ui::get_menu_touched_item_index(params(h, 1)[0]);
 			return true;
 		}
-		case OP_GET_MENU_TOUCHED_ITEM_INDEX:
-		{
-			int32_t *v = cast<int32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			CRunningScript__CollectParameters(script.handle, 1);
-			uint32_t maxtime = ScriptParams[0];	// touch valid time
-			*v = ui::get_menu_touched_item_index(maxtime);
-			return true;
-		}
-		case OP_SET_MENU_ACTIVE_ITEM_INDEX:
-		{
-			CRunningScript__CollectParameters(script.handle, 1);
-			int32_t page_index = ScriptParams[0];
-			ui::set_menu_active_item_index(page_index);
-			return true;
-		}
-		case OP_GET_MENU_ACTIVE_ITEM_INDEX:
-		{
-			int32_t *v = cast<int32_t *>(CRunningScript__GetPointerToScriptVariable(script.handle, 0));
-			*v = ui::get_menu_active_item_index();
-			return true;
-		}
+		case 0x0DF5: ui::set_menu_active_item_index(params(h, 1)[0]); return true;
+		case 0x0DF6: *var(h) = ui::get_menu_active_item_index(); return true;
 		default:
 			return false;
 		}
 	}
+
+	// libGame.so's build ID and its code segment
+	bool find_game()
+	{
+		struct ctx { bool match; uintptr_t base; ptr exec; size_t size; } c = {};
+		dl_iterate_phdr([](dl_phdr_info *info, size_t, void *out) -> int {
+			if (!info->dlpi_name || !strstr(info->dlpi_name, "libGame.so")) return 0;
+			ctx &c = *cast<ctx *>(out);
+			c.base = info->dlpi_addr;
+			for (int i = 0; i < info->dlpi_phnum; i++)
+			{
+				const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+				if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && !c.exec)
+				{
+					c.exec = cast<ptr>(info->dlpi_addr + ph.p_vaddr);
+					c.size = ph.p_memsz;
+				}
+				if (ph.p_type != PT_NOTE) continue;
+				const uint8_t *p = cast<const uint8_t *>(info->dlpi_addr + ph.p_vaddr), *end = p + ph.p_memsz;
+				while (p + 12 <= end)
+				{
+					const ElfW(Nhdr) *n = cast<const ElfW(Nhdr) *>(p);
+					const uint8_t *name = p + 12, *desc = name + ((n->n_namesz + 3) & ~3u);
+					if (n->n_type == NT_GNU_BUILD_ID && n->n_descsz == sizeof(kBuildId))
+						c.match = memcmp(desc, kBuildId, sizeof(kBuildId)) == 0;
+					p = desc + ((n->n_descsz + 3) & ~3u);
+				}
+			}
+			return 1;
+		}, &c);
+		image_base = c.base;
+		exec_start = c.exec;
+		exec_size = c.size;
+		return c.match;
+	}
+
+	template <typename T> bool sym(T &out, LPCSTR name)
+	{
+		out = cast<T>(xdl_sym(game, name, NULL));
+		if (!out) utils::log("symbol not found: %s", name);
+		return out != NULL;
+	}
+
+	bool hook(LPCSTR name, void *func, void *orig)
+	{
+		if (shadowhook_hook_sym_name(kGame, name, func, cast<void **>(orig)))
+			return true;
+		utils::log("hook failed: %s (%s)", name, shadowhook_to_errmsg(shadowhook_get_errno()));
+		return false;
+	}
+
+	// CRunningScript::Process has ProcessOneCommand inlined: point its command loop at the real one, which is hooked.
+	// Found by its bytes: mov x0, x19; blr x8; tst w0, #0xff; b.ne <exit>; then the loop start reads the IP from [x19, #0x20]
+	bool redirect_command_loop()
+	{
+		size_t size = 0;
+		uint32_t *f = cast<uint32_t *>(xdl_sym(game, "_ZN14CRunningScript7ProcessEv", &size));
+		ptr poc = cast<ptr>(xdl_sym(game, "_ZN14CRunningScript17ProcessOneCommandEv", NULL));
+		if (!f || !poc || !size)
+			return false;
+		const uint32_t n = size / 4;
+		for (uint32_t i = 0; i + 8 <= n; i++)
+		{
+			if (f[i] != 0xAA1303E0 || f[i + 1] != 0xD63F0100 || f[i + 2] != 0x72001C1F || (f[i + 3] & 0xFF00001F) != 0x54000001 ||
+				f[i + 4] != 0x79400288 || f[i + 5] != 0xF940126A || f[i + 6] != 0x11000508 || f[i + 7] != 0x79000288)
+				continue;
+			uint32_t *loop = &f[i + 4];
+			// the b.ne's target, the loop's exit
+			int32_t imm19 = int32_t(f[i + 3] << 8) >> 13;
+			ptr exit = cast<ptr>(&f[i + 3]) + imm19 * 4;
+			auto rel = [](void *from, void *to) { return int64_t(cast<ptr>(to) - cast<ptr>(from)) / 4; };
+			uint32_t code[5];
+			code[0] = 0xAA1303E0;												// mov x0, x19
+			code[1] = 0x94000000 | (rel(&loop[1], poc) & 0x3FFFFFF);			// bl ProcessOneCommand
+			code[2] = 0x72001C1F;												// tst w0, #0xff
+			code[3] = 0x54000001 | ((rel(&loop[3], exit) & 0x7FFFF) << 5);		// b.ne <exit>
+			code[4] = 0x14000000 | (rel(&loop[4], loop) & 0x3FFFFFF);			// b <loop>
+			mem_write(cast<ptr>(loop), code, sizeof(code), true);
+			return true;
+		}
+		return false;
+	}
+
+	bool init_code()
+	{
+		if (!sym(CTimer__m_snTimeInMilliseconds, "_ZN6CTimer22m_snTimeInMillisecondsE") ||
+			!sym(ScriptParams, "ScriptParams") ||
+			!sym(CTheScripts__pActiveScripts, "_ZN11CTheScripts14pActiveScriptsE") ||
+			!sym(CTheScripts__StartNewScript, "_ZN11CTheScripts14StartNewScriptEPh") ||
+			!sym(CRunningScript__GetPointerToScriptVariable, "_ZN14CRunningScript26GetPointerToScriptVariableEh") ||
+			!sym(CRunningScript__CollectParameters, "_ZN14CRunningScript17CollectParametersEs") ||
+			!sym(CRunningScript__UpdateCompareFlag, "_ZN14CRunningScript17UpdateCompareFlagEh") ||
+			!sym(OS_ScreenGetWidth, "_Z17OS_ScreenGetWidthv") ||
+			!sym(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv"))
+			return false;
+		if (!redirect_command_loop())
+		{
+			utils::log("CRunningScript::Process: command loop not found");
+			return false;
+		}
+		return hook("_ZN14CRunningScript17ProcessOneCommandEv", cast<void *>(CRunningScript__ProcessOneCommand), &CRunningScript__ProcessOneCommand_) &&
+			   hook("_ZN11CTheScripts4InitEv", cast<void *>(CTheScripts__Init), &CTheScripts__Init_) &&
+			   hook("_ZN11CTheScripts4LoadEv", cast<void *>(SA_CTheScripts__Load), &SA_CTheScripts__Load_) &&
+			   hook("_ZN11CTheScripts4SaveEv", cast<void *>(SA_CTheScripts__Save), &SA_CTheScripts__Save_) &&
+			   hook("_ZN5CText3GetEPKc", cast<void *>(CText__Get), &CText__Get_) &&
+			   hook("_Z14AND_TouchEventiiii", cast<void *>(AND_TouchEvent), &AND_TouchEvent_);
+	}
+
+	void initialize()
+	{
+		// Mod Loader sets ML_PLUGIN_DIR only while it loads this plugin
+		const char *dir = getenv("ML_PLUGIN_DIR");
+		if (!dir)
+		{
+			__android_log_print(ANDROID_LOG_ERROR, "CLEO", "ML_PLUGIN_DIR not set; load CLEO with Mod Loader");
+			return;
+		}
+		storage_dir = strutils::path_normalize(dir, strutils::tspMake);
+		utils::set_log_file(storage_dir + "cleo.log");
+		utils::log(VERSION_STR);
+		if (!find_game())
+		{
+			utils::log("not GTA SA 2.11 arm64; doing nothing");
+			return;
+		}
+		game = xdl_open(kGame, XDL_DEFAULT);
+		if (!game)
+		{
+			utils::log("libGame.so not loaded");
+			return;
+		}
+		if (!init_code())
+		{
+			utils::log("initialize failed");
+			return;
+		}
+		if (!ui::init(game))
+			utils::log("menu drawing not available");
+		utils::log("initialize success, scripts from %s", storage_dir.c_str());
+	}
+
+	// a static object, so it runs after this file's globals are constructed
+	static struct Startup { Startup() { initialize(); } } startup;
 }

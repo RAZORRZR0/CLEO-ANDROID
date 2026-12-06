@@ -1,16 +1,12 @@
 #include "ui.h"
-#include "armhook.h"
 #include "utils.h"
-#include "pattern.h"
 #include "touch.h"
 #include "strutils.h"
-#include "memutils.h"
+#include "shadowhook.h"
+#include "xdl.h"
 
 namespace ui
 {
-	typedef void (*fn_Draw_Poly)(float, float, float, float, float, float, float, float, uint8_t *);
-	fn_Draw_Poly draw_poly;
-
 	enum eAlign
 	{
 		eAlignCenter,
@@ -25,670 +21,111 @@ namespace ui
 		eStyleSpecial
 	};
 
-	typedef void (*fn_Print_String)(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style);
-	fn_Print_String print_string;
-
 	void on_draw();
 
-	uint8_t menu_arrow_color[4];
-	uint8_t menu_arrow_selected_alpha;
-	uint8_t menu_active_item_font_color[4];
-	uint8_t menu_selected_item_font_color[4];
+	uint8_t menu_arrow_color[4] = { 55, 127, 175, 100 };
+	uint8_t menu_arrow_selected_alpha = 180;
+	uint8_t menu_selected_item_font_color[4] = { 40, 235, 24, 255 };
 
-	namespace gta3
+	// @CSprite2d::Draw2DPolygon
+	void (*CSprite2d__Draw2DPolygon)(float, float, float, float, float, float, float, float, uint8_t *);
+
+	// @CHud::Draw
+	void (*CHud__Draw_)();
+	void CHud__Draw()
 	{
-		// @CSprite2d::SetVertices
-		typedef void (*fn_CSprite2d__SetVertices)(float, float, float, float, float, float, float, float, uint8_t *, uint8_t *, uint8_t *, uint8_t *);
-		fn_CSprite2d__SetVertices CSprite2d__SetVertices;
-
-		// @RwRenderStateSet
-		typedef int32_t (*fn_RwRenderStateSet)(int32_t state, int32_t val);
-		fn_RwRenderStateSet RwRenderStateSet;
-
-		// @RwIm2DRenderPrimitive
-		typedef void (*fn_RwIm2DRenderPrimitive)(int32_t type, void *verts, int32_t count);
-		fn_RwIm2DRenderPrimitive RwIm2DRenderPrimitive;
-
-		// @CSprite2d::maVertices
-		void *CSprite2d__maVertices;
-
-		// @CHud::Draw
-		typedef void (*fn_CHud__Draw)();
-		fn_CHud__Draw _CHud__Draw, CHud__Draw_;
-		void CHud__Draw()
-		{
-			CHud__Draw_();
-			on_draw();
-		}
-
-		// @CFont::Details
-		#pragma pack(push, 1)
-		struct _CFont__Details
-		{
-			uint32_t	m_dwColor;				// 0x00
-			float		m_fScaleX;	 			// 0x04
-			float		m_fScaleY;	 			// 0x08
-			float		m_fSlant;	 			// 0x0C
-			float		m_fSlantRefPointX;		// 0x10
-			float		m_fSlantRefPointY;		// 0x14
-			bool		m_bLeftJustify;			// 0x18
-			bool		m_bCentre;				// 0x19
-			bool		m_bRightJustify;		// 0x1A
-			bool		m_bBackground;			// 0x1B
-			bool		m_bBackGroundOnlyText;	// 0x1C
-			bool		m_bProp;				// 0x1D
-			uint16_t	m_bPad0;				// 0x1E
-			float		m_fAlphaFade; 			// 0x20
-			uint32_t	m_dwBackgroundColor;	// 0x24
-			float		m_fWrapx;	 			// 0x28
-			float		m_fCentreSize; 			// 0x2C
-			float		m_fRightJustifyWrap;	// 0x30
-			uint16_t	m_wFontStyle;			// 0x34
-			uint16_t	m_wPad0;				// 0x36
-			uint32_t	m_dwUnk3;				// 0x38
-			uint16_t	m_wDropShadowPosition;	// 0x3C
-			uint32_t	m_dwDropColor;			// 0x3E
-			uint16_t	m_wPad1;				// 0x42
-		} *CFont__Details;
-		#pragma pack(pop)
-
-		STRUCT_SIZE(_CFont__Details, 0x44);
-
-		// @CFont::SetFontStyle
-		typedef void (*fn_CFont__SetFontStyle)(uint16_t);
-		fn_CFont__SetFontStyle CFont__SetFontStyle;
-
-		// @CFont::PrintString
-		typedef void (*fn_CFont__PrintString)(float, float, uint16_t *);
-		fn_CFont__PrintString CFont__PrintString;
-
-		// @RsGlobal
-		void *RsGlobal;
-
-		float trans_x(float x) { return x * *cast<int32_t *>(cast<uint32_t>(RsGlobal) + 12); }
-		float trans_y(float y) { return y * *cast<int32_t *>(cast<uint32_t>(RsGlobal) + 16); }
-
-		void _draw_poly(float topleftx, float toplefty, float toprightx, float toprighty,
-					  float bottomleftx, float bottomlefty, float bottomrightx, float bottomrighty, uint8_t *rgba)
-		{
-			CSprite2d__SetVertices(trans_x(topleftx), trans_y(toplefty), trans_x(toprightx), trans_y(toprighty),
-					 	 	 	 trans_x(bottomleftx), trans_y(bottomlefty), trans_x(bottomrightx), trans_y(bottomrighty),
-					 	 	 	 rgba, rgba, rgba, rgba);
-			RwRenderStateSet(1, 0);
-			RwRenderStateSet(7, 1);
-			RwRenderStateSet(6, 0);
-			RwRenderStateSet(8, 0);
-			RwRenderStateSet(12, rgba[3] != 255);
-			RwIm2DRenderPrimitive(5, CSprite2d__maVertices, 4);
-			RwRenderStateSet(6, 1);
-			RwRenderStateSet(8, 1);
-			RwRenderStateSet(7, 2);
-		}
-
-		void _print_string(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style)
-		{
-			// save current font settings
-			_CFont__Details	*fd = CFont__Details;
-			_CFont__Details fdbcp = *fd;
-
-			// set font align
-			fd->m_bCentre = false;
-			fd->m_bLeftJustify = false;
-			fd->m_bRightJustify = false;
-			switch (align)
-			{
-			case eAlignCenter:
-				fd->m_bCentre = true;
-				break;
-			case eAlignLeft:
-				fd->m_bLeftJustify = true;
-				break;
-			case eAlignRight:
-				fd->m_bRightJustify = true;
-				break;
-			}
-			// style
-			switch (style)
-			{
-			case eStyleClassic:
-				CFont__SetFontStyle(2);
-				scalex *= 2.6;
-				scaley *= 1.5;
-				break;
-			case eStyleSimple:
-				CFont__SetFontStyle(2);
-				scalex *= 2.4;
-				scaley *= 1.3;
-				break;
-			case eStyleSpecial:
-				CFont__SetFontStyle(0);
-				break;
-			}
-			// scale
-			fd->m_fScaleX = scalex;
-			fd->m_fScaleY = scaley;
-			// color
-			fd->m_dwColor = *cast<uint32_t*>(rgba);
-			// common
-			fd->m_bBackground = false;
-			fd->m_bProp = true;
-			fd->m_wDropShadowPosition = 1;
-			fd->m_dwDropColor = 0xFF000000;
-
-			// print string
-			CFont__PrintString(trans_x(x), trans_y(y), str);
-
-			// restore font settings
-			*fd = fdbcp;
-		}
-
-		void init()
-		{
-			// @CSprite2d::SetVertices
-			CSprite2d__SetVertices = getsym<fn_CSprite2d__SetVertices>("_ZN9CSprite2d11SetVerticesEffffffffRK5CRGBAS2_S2_S2_");
-			// @RwRenderStateSet
-			RwRenderStateSet = getsym<fn_RwRenderStateSet>("_Z16RwRenderStateSet13RwRenderStatePv");
-			// @RwIm2DRenderPrimitive
-			RwIm2DRenderPrimitive = getsym<fn_RwIm2DRenderPrimitive>("_Z21RwIm2DRenderPrimitive15RwPrimitiveTypeP14RwOpenGLVertexi");
-			// @CSprite2d::maVertices
-			CSprite2d__maVertices = getsym<void *>("_ZN9CSprite2d10maVerticesE");
-
-			// @CHud::Draw
-			_CHud__Draw = getsym<fn_CHud__Draw>("_ZN4CHud4DrawEv");
-			armhook::hook_thumb_func(_CHud__Draw, 4, CHud__Draw, &CHud__Draw_);
-			// @CFont::Details
-			CFont__Details = getsym<_CFont__Details*>("_ZN5CFont7DetailsE");
-			// @CFont::SetFontStyle
-			CFont__SetFontStyle = getsym<fn_CFont__SetFontStyle>("_ZN5CFont12SetFontStyleEs");
-			// @CFont::PrintString
-			CFont__PrintString = getsym<fn_CFont__PrintString>("_ZN5CFont11PrintStringEffPt");
-			// @RsGlobal
-			RsGlobal = getsym<void *>("RsGlobal");
-
-			draw_poly = _draw_poly;
-			print_string = _print_string;
-
-			uint8_t color[4] = {225, 216, 161, 255};
-			memcpy(menu_selected_item_font_color, color, sizeof(color));
-			uint8_t arrow_color[4] = { 55, 127, 175, 110 };
-			memcpy(menu_arrow_color, arrow_color, sizeof(arrow_color));
-			menu_arrow_selected_alpha = 220;
-		}
+		CHud__Draw_();
+		on_draw();
 	}
 
-	namespace vc
+	// @CFont::Details, the same layout as 2.00 (checked against the CFont setters in 2.11)
+	#pragma pack(push, 1)
+	struct _CFont__Details
 	{
-		// @CSprite2d::Draw2DPolygon
-		typedef void (*fn_CSprite2d__Draw2DPolygon)(float, float, float, float, float, float, float, float, uint8_t *);
-		fn_CSprite2d__Draw2DPolygon CSprite2d__Draw2DPolygon;
+		uint32_t	m_dwColor;				// 0x00
+		float		m_fScaleX;	 			// 0x04
+		float		m_fScaleY;	 			// 0x08
+		float		m_fSlant;	 			// 0x0C
+		float		m_fSlantRefPointX;		// 0x10
+		float		m_fSlantRefPointY;		// 0x14
+		bool		m_bLeftJustify;			// 0x18
+		bool		m_bCentre;				// 0x19
+		bool		m_bRightJustify;		// 0x1A
+		bool		m_bBackground;			// 0x1B
+		bool		m_bBackGroundOnlyText;	// 0x1C
+		bool		m_bProp;				// 0x1D
+		bool		m_bUnk0;				// 0x1E
+		bool		m_bFlash;				// 0x1F
+		float		m_fAlpha; 				// 0x20
+		uint32_t	m_dwBackgroundColor;	// 0x24
+		float		m_fWrapx;	 			// 0x28
+		float		m_fCentreSize; 			// 0x2C
+		float		m_fRightJustifyWrap;	// 0x30
+		uint8_t		m_bFontStyle;			// 0x34
+		uint8_t		m_bFontStyle_unk;		// 0x35
+		uint8_t		m_bDropShadowPosition;	// 0x36
+		uint32_t	m_dwDropColor;			// 0x37
+		uint8_t		m_bEdge1;				// 0x3B
+		uint8_t		m_bEdge2;				// 0x3C
+		uint8_t		padding[3];				// 0x3D
+	} *CFont__Details;
+	#pragma pack(pop)
+	static_assert(sizeof(_CFont__Details) == 0x40);
 
-		// @CHud::Draw
-		typedef void (*fn_CHud__Draw)();
-		fn_CHud__Draw _CHud__Draw, CHud__Draw_;
-		void CHud__Draw()
-		{
-			CHud__Draw_();
-			on_draw();
-		}
+	void (*CFont__SetFontStyle)(uint8_t);
+	void (*CFont__PrintString)(float, float, uint16_t *);
+	int32_t (*OS_ScreenGetWidth)();
+	int32_t (*OS_ScreenGetHeight)();
 
-		// @CFont::Details
-		#pragma pack(push, 1)
-		struct _CFont__Details
-		{
-			uint32_t	m_dwColor;				// 0x00
-			float		m_fScaleX;	 			// 0x04
-			float		m_fScaleY;	 			// 0x08
-			float		m_fSlant;	 			// 0x0C
-			float		m_fSlantRefPointX;		// 0x10
-			float		m_fSlantRefPointY;		// 0x14
-			bool		m_bLeftJustify;			// 0x18
-			bool		m_bCentre;				// 0x19
-			bool		m_bRightJustify;		// 0x1A
-			bool		m_bBackground;			// 0x1B
-			bool		m_bBackGroundOnlyText;	// 0x1C
-			bool		m_bProp;				// 0x1D
-			bool		m_bUnk0;				// 0x1E
-			bool		m_bFlash;				// 0x1F
-			uint32_t	m_dwUnk1;				// 0x20
-			float		m_fAlphaFade; 			// 0x24
-			uint32_t	m_dwBackgroundColor;	// 0x28
-			float		m_fWrapx;	 			// 0x2C
-			float		m_fCentreSize; 			// 0x30
-			float		m_fRightJustifyWrap;	// 0x34
-			uint16_t	m_wFontStyle;			// 0x38
-			bool		m_bFontStyle_unk;		// 0x3A
-			bool		m_bUnk2;				// 0x3B
-			uint32_t	m_dwUnk3;				// 0x3C
-			uint16_t	m_wDropShadowPosition;	// 0x40
-			uint32_t	m_dwDropColor;			// 0x42
-			uint8_t		m_bUnk4[0x12];			// 0x46
-		} *CFont__Details;
-		#pragma pack(pop)
+	float trans_x(float x) { return x * OS_ScreenGetWidth(); }
+	float trans_y(float y) { return y * OS_ScreenGetHeight(); }
 
-		STRUCT_SIZE(_CFont__Details, 0x58);
-
-		// @CFont::SetFontStyle
-		typedef void (*fn_CFont__SetFontStyle)(uint16_t);
-		fn_CFont__SetFontStyle CFont__SetFontStyle;
-
-		// @CFont::PrintString
-		typedef void (*fn_CFont__PrintString)(float, float, uint16_t *);
-		fn_CFont__PrintString CFont__PrintString;
-
-		// @RsGlobal
-		void *RsGlobal;
-
-		float trans_x(float x) { return x * *cast<int32_t *>(cast<uint32_t>(RsGlobal) + 12); }
-		float trans_y(float y) { return y * *cast<int32_t *>(cast<uint32_t>(RsGlobal) + 16); }
-
-		void _draw_poly(float topleftx, float toplefty, float toprightx, float toprighty,
-					  float bottomleftx, float bottomlefty, float bottomrightx, float bottomrighty, uint8_t *rgba)
-		{
-			CSprite2d__Draw2DPolygon(trans_x(topleftx), trans_y(toplefty), trans_x(toprightx), trans_y(toprighty),
-									 trans_x(bottomleftx), trans_y(bottomlefty), trans_x(bottomrightx), trans_y(bottomrighty), rgba);
-		}
-
-		void _print_string(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style)
-		{
-			// save current font settings
-			_CFont__Details	*fd = CFont__Details;
-			_CFont__Details fdbcp = *fd;
-
-			// set font align
-			fd->m_bCentre = false;
-			fd->m_bLeftJustify = false;
-			fd->m_bRightJustify = false;
-			switch (align)
-			{
-			case eAlignCenter:
-				fd->m_bCentre = true;
-				break;
-			case eAlignLeft:
-				fd->m_bLeftJustify = true;
-				break;
-			case eAlignRight:
-				fd->m_bRightJustify = true;
-				break;
-			}
-			// style
-			switch (style)
-			{
-			case eStyleClassic:
-				CFont__SetFontStyle(2);
-				scalex *= 1.9;
-				scaley *= 1.5;
-				break;
-			case eStyleSimple:
-				CFont__SetFontStyle(2);
-				scalex *= 1.8;
-				scaley *= 1.3;
-				break;
-			case eStyleSpecial:
-				CFont__SetFontStyle(0);
-				break;
-			}
-			// scale
-			fd->m_fScaleX = scalex;
-			fd->m_fScaleY = scaley;
-			// color
-			fd->m_dwColor = *cast<uint32_t*>(rgba);
-			// common
-			fd->m_bBackground = false;
-			fd->m_bFlash = false;
-			fd->m_bProp = true;
-			fd->m_wDropShadowPosition = 1;
-			fd->m_dwDropColor = 0xFF000000;
-
-			// print string
-			CFont__PrintString(trans_x(x), trans_y(y), str);
-
-			// restore font settings
-			*fd = fdbcp;
-		}
-
-		void init()
-		{
-			// @CSprite2d::Draw2DPolygon
-			CSprite2d__Draw2DPolygon = getsym<fn_CSprite2d__Draw2DPolygon>("_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
-			// @CHud::Draw
-			_CHud__Draw = getsym<fn_CHud__Draw>("_ZN4CHud4DrawEv");
-			armhook::hook_thumb_func(_CHud__Draw, 4, CHud__Draw, &CHud__Draw_);
-			// @CFont::Details
-			CFont__Details = getsym<_CFont__Details*>("_ZN5CFont7DetailsE");
-			// @CFont::SetFontStyle
-			CFont__SetFontStyle = getsym<fn_CFont__SetFontStyle>("_ZN5CFont12SetFontStyleEs");
-			// @CFont::PrintString
-			CFont__PrintString = getsym<fn_CFont__PrintString>("_ZN5CFont11PrintStringEffPt");
-			// @RsGlobal
-			RsGlobal = getsym<void *>("RsGlobal");
-
-			draw_poly = _draw_poly;
-			print_string = _print_string;
-
-			uint8_t color[4] = {225, 216, 161, 255};
-			memcpy(menu_selected_item_font_color, color, sizeof(color));
-			uint8_t arrow_color[4] = { 55, 127, 175, 110 };
-			memcpy(menu_arrow_color, arrow_color, sizeof(arrow_color));
-			menu_arrow_selected_alpha = 220;
-		}
+	void draw_poly(float topleftx, float toplefty, float toprightx, float toprighty,
+				   float bottomleftx, float bottomlefty, float bottomrightx, float bottomrighty, uint8_t *rgba)
+	{
+		CSprite2d__Draw2DPolygon(trans_x(topleftx), trans_y(toplefty), trans_x(toprightx), trans_y(toprighty),
+								 trans_x(bottomleftx), trans_y(bottomlefty), trans_x(bottomrightx), trans_y(bottomrighty), rgba);
 	}
 
-	namespace sa
+	void print_string(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style)
 	{
-		// @CSprite2d::Draw2DPolygon
-		typedef void (*fn_CSprite2d__Draw2DPolygon)(float, float, float, float, float, float, float, float, uint8_t *);
-		fn_CSprite2d__Draw2DPolygon CSprite2d__Draw2DPolygon;
-
-		// @CHud::Draw
-		typedef void (*fn_CHud__Draw)();
-		fn_CHud__Draw _CHud__Draw, CHud__Draw_;
-		void CHud__Draw()
+		// save current font settings
+		_CFont__Details	*fd = CFont__Details;
+		_CFont__Details fdbcp = *fd;
+		// align
+		fd->m_bCentre = align == eAlignCenter;
+		fd->m_bLeftJustify = align == eAlignLeft;
+		fd->m_bRightJustify = align == eAlignRight;
+		// style
+		switch (style)
 		{
-			CHud__Draw_();
-			on_draw();
+		case eStyleClassic:
+			CFont__SetFontStyle(3);
+			scalex *= 1.9;
+			scaley *= 1.5;
+			break;
+		case eStyleSimple:
+			CFont__SetFontStyle(2);
+			scalex *= 1.4;
+			scaley *= 1.3;
+			break;
+		case eStyleSpecial:
+			CFont__SetFontStyle(0);
+			break;
 		}
-
-		// @CFont::Details
-		#pragma pack(push, 1)
-		struct _CFont__Details
-		{
-			uint32_t	m_dwColor;				// 0x00
-			float		m_fScaleX;	 			// 0x04
-			float		m_fScaleY;	 			// 0x08
-			float		m_fSlant;	 			// 0x0C
-			float		m_fSlantRefPointX;		// 0x10
-			float		m_fSlantRefPointY;		// 0x14
-			bool		m_bLeftJustify;			// 0x18
-			bool		m_bCentre;				// 0x19
-			bool		m_bRightJustify;		// 0x1A
-			bool		m_bBackground;			// 0x1B
-			bool		m_bBackGroundOnlyText;	// 0x1C
-			bool		m_bProp;				// 0x1D
-			bool		m_bUnk0;				// 0x1E
-			bool		m_bFlash;				// 0x1F
-			float		m_fAlpha; 				// 0x20
-			uint32_t	m_dwBackgroundColor;	// 0x24
-			float		m_fWrapx;	 			// 0x28
-			float		m_fCentreSize; 			// 0x2C
-			float		m_fRightJustifyWrap;	// 0x30
-			uint8_t		m_bFontStyle;			// 0x34
-			uint8_t		m_bFontStyle_unk;		// 0x35
-			uint8_t		m_bDropShadowPosition;	// 0x36
-			uint32_t	m_dwDropColor;			// 0x37
-			uint8_t		m_bEdge1;				// 0x3B
-			uint8_t		m_bEdge2;				// 0x3C
-			uint8_t		padding[3];				// 0x3D
-		} *CFont__Details;
-		#pragma pack(pop)
-
-		STRUCT_SIZE(_CFont__Details, 0x40);
-
-		// @CFont::SetFontStyle
-		typedef void (*fn_CFont__SetFontStyle)(uint8_t);
-		fn_CFont__SetFontStyle CFont__SetFontStyle;
-
-		// @CFont::PrintString
-		typedef void (*fn_CFont__PrintString)(float, float, uint16_t *);
-		fn_CFont__PrintString CFont__PrintString;
-
-		// @RsGlobal
-		void *RsGlobal;
-
-		float trans_x(float x) { return x * *cast<int32_t *>(cast<uint32_t>(RsGlobal) + 4); }
-		float trans_y(float y) { return y * *cast<int32_t *>(cast<uint32_t>(RsGlobal) + 8); }
-
-		void _draw_poly(float topleftx, float toplefty, float toprightx, float toprighty,
-					  float bottomleftx, float bottomlefty, float bottomrightx, float bottomrighty, uint8_t *rgba)
-		{
-			CSprite2d__Draw2DPolygon(trans_x(topleftx), trans_y(toplefty), trans_x(toprightx), trans_y(toprighty),
-									 trans_x(bottomleftx), trans_y(bottomlefty), trans_x(bottomrightx), trans_y(bottomrighty), rgba);
-		}
-
-		void _print_string(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style)
-		{
-			// utils::log("%x %d %d %d %d", rgba, rgba[0], rgba[1], rgba[2], rgba[3]);
-
-			// save current font settings
-			_CFont__Details	*fd = CFont__Details;
-			_CFont__Details fdbcp = *fd;
-
-			// set font align
-			fd->m_bCentre = false;
-			fd->m_bLeftJustify = false;
-			fd->m_bRightJustify = false;
-			switch (align)
-			{
-			case eAlignCenter:
-				fd->m_bCentre = true;
-				break;
-			case eAlignLeft:
-				fd->m_bLeftJustify = true;
-				break;
-			case eAlignRight:
-				fd->m_bRightJustify = true;
-				break;
-			}
-			// style
-			switch (style)
-			{
-			case eStyleClassic:
-				CFont__SetFontStyle(3);
-				scalex *= 1.9;
-				scaley *= 1.5;
-				break;
-			case eStyleSimple:
-				CFont__SetFontStyle(2);
-				scalex *= 1.4;
-				scaley *= 1.3;
-				break;
-			case eStyleSpecial:
-				CFont__SetFontStyle(0);
-				break;
-			}
-			// scale
-			fd->m_fScaleX = scalex;
-			fd->m_fScaleY = scaley;
-			// color
-			fd->m_dwColor = *cast<uint32_t*>(rgba);
-			// common
-			fd->m_bBackground = false;
-			fd->m_bFlash = false;
-			fd->m_bProp = true;
-			fd->m_bDropShadowPosition = 1;
-			fd->m_bEdge1 = 0;
-			fd->m_bEdge2 = 0;
-			fd->m_dwDropColor = 0xFF000000;
-
-			// print string
-			CFont__PrintString(trans_x(x), trans_y(y), str);
-
-			// restore font settings
-			*fd = fdbcp;
-		}
-
-		void init()
-		{
-			// @CSprite2d::Draw2DPolygon
-			CSprite2d__Draw2DPolygon = getsym<fn_CSprite2d__Draw2DPolygon>("_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
-			// @CHud::Draw
-			_CHud__Draw = getsym<fn_CHud__Draw>("_ZN4CHud4DrawEv");
-			armhook::hook_thumb_func(_CHud__Draw, 4, CHud__Draw, &CHud__Draw_);
-			// @CFont::Details
-			CFont__Details = getsym<_CFont__Details*>("_ZN5CFont7DetailsE");
-			// @CFont::SetFontStyle
-			CFont__SetFontStyle = getsym<fn_CFont__SetFontStyle>("_ZN5CFont12SetFontStyleEh");
-			// @CFont::PrintString
-			CFont__PrintString = getsym<fn_CFont__PrintString>("_ZN5CFont11PrintStringEffPt");
-			// @RsGlobal
-			RsGlobal = getsym<void *>("RsGlobal");
-
-			draw_poly = _draw_poly;
-			print_string = _print_string;
-
-			uint8_t color[4] = { 40, 235, 24, 255 };
-			memcpy(menu_selected_item_font_color, color, sizeof(color));
-			uint8_t arrow_color[4] = { 55, 127, 175, 100 };
-			memcpy(menu_arrow_color, arrow_color, sizeof(arrow_color));
-			menu_arrow_selected_alpha = 180;
-		}
-	}
-
-	namespace lcs
-	{
-		// @CSprite2d::Draw2DPolygon
-		typedef void (*fn_CSprite2d__Draw2DPolygon)(float, float, float, float, float, float, float, float, uint8_t *);
-		fn_CSprite2d__Draw2DPolygon CSprite2d__Draw2DPolygon;
-
-		// @CHud::Draw
-		typedef void (*fn_CHud__Draw)();
-		fn_CHud__Draw _CHud__Draw, CHud__Draw_;
-		void CHud__Draw()
-		{
-			CHud__Draw_();
-			on_draw();
-		}
-
-		// @CFont::Details
-		#pragma pack(push, 1)
-		struct _CFont__Details
-		{
-			uint32_t	m_dwColor;				// 0x00
-			float		m_fScaleX;	 			// 0x04
-			float		m_fScaleY;	 			// 0x08
-			float		m_fSlant;	 			// 0x0C
-			float		m_fSlantRefPointX;		// 0x10
-			float		m_fSlantRefPointY;		// 0x14
-			bool		m_bLeftJustify;			// 0x18
-			bool		m_bCentre;				// 0x19
-			bool		m_bRightJustify;		// 0x1A
-			bool		m_bBackground;			// 0x1B
-			bool		m_bBackGroundOnlyText;	// 0x1C
-			bool		m_bProp;				// 0x1D
-			bool		m_bUnk0;				// 0x1E
-			bool		m_bFlash;				// 0x1F
-			uint32_t	m_dwUnk1;				// 0x20
-			float		m_fAlphaFade; 			// 0x24
-			uint32_t	m_dwBackgroundColor;	// 0x28
-			float		m_fWrapx;	 			// 0x2C
-			float		m_fCentreSize; 			// 0x30
-			float		m_fRightJustifyWrap;	// 0x34
-			uint16_t	m_wFontStyle;			// 0x38
-			bool		m_bFontStyle_unk;		// 0x3A
-			bool		m_bUnk2;				// 0x3B
-			uint32_t	m_dwUnk3;				// 0x3C
-			uint16_t	m_wDropShadowPosition;	// 0x40
-			uint16_t	m_wUnkPad;				// 0x42
-			uint32_t	m_dwDropColor;			// 0x44
-			uint32_t	m_dwUnk4[4];			// 0x48
-			uint32_t	m_dwOutlineColor;		// 0x58
-			uint32_t	m_bOutlineOn;			// 0x5C
-			uint32_t	m_dwNewLineAdd;			// 0x60
-			float		m_fIconScale; 			// 0x64
-			float		m_fIconYCorrection;		// 0x68
-			float		m_fIconXCorrection;		// 0x6C
-		} *CFont__Details;
-		#pragma pack(pop)
-		
-		STRUCT_SIZE(_CFont__Details, 0x70);
-
-		// @CFont::SetFontStyle
-		typedef void (*fn_CFont__SetFontStyle)(uint16_t);
-		fn_CFont__SetFontStyle CFont__SetFontStyle;
-
-		// @CFont::PrintString
-		typedef void (*fn_CFont__PrintString)(float, float, uint16_t *, float *);
-		fn_CFont__PrintString CFont__PrintString;
-		
-		float trans_x(float x) { return x * 640.0; }
-		float trans_y(float y) { return y * 448.0; }
-		
-		void _draw_poly(float topleftx, float toplefty, float toprightx, float toprighty, float bottomleftx, float bottomlefty, float bottomrightx, float bottomrighty, uint8_t *rgba)
-		{
-			CSprite2d__Draw2DPolygon(trans_x(topleftx), trans_y(toplefty), trans_x(toprightx), trans_y(toprighty), trans_x(bottomleftx), trans_y(bottomlefty), trans_x(bottomrightx), trans_y(bottomrighty), rgba);
-		}
-
-		void _print_string(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style)
-		{
-			// save current font settings
-			_CFont__Details	*fd = CFont__Details;
-			_CFont__Details fdbcp = *fd;
-
-			// set font align
-			fd->m_bCentre = false;
-			fd->m_bLeftJustify = false;
-			fd->m_bRightJustify = false;
-			switch (align)
-			{
-			case eAlignCenter:
-				fd->m_bCentre = true;
-				break;
-			case eAlignLeft:
-				fd->m_bLeftJustify = true;
-				break;
-			case eAlignRight:
-				fd->m_bRightJustify = true;
-				break;
-			}
-			// style
-			switch (style)
-			{
-			case eStyleClassic:
-				CFont__SetFontStyle(2);
-				scalex *= 1.2f;
-				scaley *= 1.3f;
-				break;
-			case eStyleSimple:
-			case eStyleSpecial:
-				CFont__SetFontStyle(2);
-				scalex *= 1.1f;
-				scaley *= 1.05f;
-				break;
-			}
-
-			// scale
-			fd->m_fScaleX = scalex;
-			fd->m_fScaleY = scaley;
-			// color
-			fd->m_dwColor = *cast<uint32_t*>(rgba);
-			// common
-			fd->m_bBackground = false;
-			fd->m_bFlash = false;
-			fd->m_bProp = true;
-			fd->m_wDropShadowPosition = 1;
-			fd->m_dwDropColor = 0xFF000000;
-
-			// print string
-			CFont__PrintString(trans_x(x), trans_y(y), str, NULL);
-
-			// restore font settings
-			*fd = fdbcp;
-		}
-
-		void init()
-		{
-			// @CSprite2d::Draw2DPolygon
-			CSprite2d__Draw2DPolygon = getsym<fn_CSprite2d__Draw2DPolygon>("_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
-			// @CHud::Draw
-			_CHud__Draw = getsym<fn_CHud__Draw>("_ZN4CHud4DrawEv");
-			armhook::hook_arm_func(_CHud__Draw, 4, CHud__Draw, &CHud__Draw_);
-			// @CFont::Details
-			CFont__Details = getsym<_CFont__Details*>("_ZN5CFont7DetailsE");
-			// @CFont::SetFontStyle
-			CFont__SetFontStyle = getsym<fn_CFont__SetFontStyle>("_ZN5CFont12SetFontStyleEs");
-			// @CFont::PrintString
-			CFont__PrintString = getsym<fn_CFont__PrintString>("_ZN5CFont11PrintStringEffPtPi");
-
-			draw_poly = _draw_poly;
-			print_string = _print_string;
-
-			uint8_t color[4] = {40, 235, 24, 255};
-			memcpy(menu_selected_item_font_color, color, sizeof(color));
-			uint8_t color_a[4] = {225, 216, 161, 255};
-			memcpy(menu_active_item_font_color, color_a, sizeof(color_a));
-			uint8_t arrow_color[4] = { 55, 127, 175, 110 };
-			memcpy(menu_arrow_color, arrow_color, sizeof(arrow_color));
-			menu_arrow_selected_alpha = 220;
-		}
+		fd->m_fScaleX = scalex;
+		fd->m_fScaleY = scaley;
+		memcpy(&fd->m_dwColor, rgba, 4);
+		fd->m_bBackground = false;
+		fd->m_bFlash = false;
+		fd->m_bProp = true;
+		fd->m_bDropShadowPosition = 1;
+		fd->m_bEdge1 = 0;
+		fd->m_bEdge2 = 0;
+		fd->m_dwDropColor = 0xFF000000;
+		CFont__PrintString(trans_x(x), trans_y(y), str);
+		// restore font settings
+		*fd = fdbcp;
 	}
 
 	// arrow
@@ -996,22 +433,16 @@ namespace ui
 			draw_menu();
 	}
 
-	void init()
+	bool init(void *game)
 	{
-		switch (core::GetGame())
-		{
-		case core::GTA3:
-			gta3::init();
-			break;
-		case core::GTAVC:
-			vc::init();
-			break;
-		case core::GTASA:
-			sa::init();
-			break;
-		case core::GTALCS:
-			lcs::init();
-			break;
-		}
+		CSprite2d__Draw2DPolygon = cast<decltype(CSprite2d__Draw2DPolygon)>(xdl_sym(game, "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA", NULL));
+		CFont__Details = cast<_CFont__Details *>(xdl_sym(game, "_ZN5CFont7DetailsE", NULL));
+		CFont__SetFontStyle = cast<decltype(CFont__SetFontStyle)>(xdl_sym(game, "_ZN5CFont12SetFontStyleEh", NULL));
+		CFont__PrintString = cast<decltype(CFont__PrintString)>(xdl_sym(game, "_ZN5CFont11PrintStringEffPs", NULL));
+		OS_ScreenGetWidth = cast<decltype(OS_ScreenGetWidth)>(xdl_sym(game, "_Z17OS_ScreenGetWidthv", NULL));
+		OS_ScreenGetHeight = cast<decltype(OS_ScreenGetHeight)>(xdl_sym(game, "_Z18OS_ScreenGetHeightv", NULL));
+		if (!CSprite2d__Draw2DPolygon || !CFont__Details || !CFont__SetFontStyle || !CFont__PrintString || !OS_ScreenGetWidth || !OS_ScreenGetHeight)
+			return false;
+		return shadowhook_hook_sym_name("libGame.so", "_ZN4CHud4DrawEv", cast<void *>(CHud__Draw), cast<void **>(&CHud__Draw_)) != NULL;
 	}
 }
