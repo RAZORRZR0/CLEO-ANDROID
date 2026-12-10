@@ -42,6 +42,18 @@ Not ported:
 - Native CLEO plugins (`.so` using `cleo.h`). Mod Loader loads native plugins.
 - File swapping. Mod Loader replaces files.
 
+## CLEO+
+All 318 opcodes of [CLEO+](https://github.com/JuniorDjjr/CLEOPlus) are built in, with CLEO+'s opcode numbers and parameters, so its Sanny Builder opcode list applies. `cleo.log` lists the groups that loaded, e.g. `CLEO+: math on, ..., events on`. `scripts/plus_test.py` writes a test script that checks 73 of them in a game.
+
+Differences on Android:
+- Pointers that opcodes return (memory, lists, render objects, special models, task and bone pointers) are 32-bit handles, accepted back by every opcode that takes a pointer.
+- No mouse, keyboard, clipboard, SA-MP or co-op: those opcodes report nothing pressed, empty, or 0. The fire key is the touch fire button; "select weapon" is the weapon button.
+- `GET_CURRENT_SAVE_SLOT` comes from the menu's load or save slot.
+- The weapon damage event for cars fires from `CVehicle::InflictDamage`, so it misses damage that goes through other paths.
+- The kill target of a player ped is its lock-on target.
+- `LOAD_ALL_PRIORITY_MODELS_NOW` uses the game's `LoadAllRequestedModels`, which can stall while the game is loading.
+- The extended-vars id is a string (`"AUTO"` or a name), as in CLEO+; a number there crashes, as on PC.
+
 ## Opcodes (Sanny Builder SCM.INI)
 ```
 ; CLEO ANDROID
@@ -73,3 +85,4 @@ Not ported:
 
 ## License
 BSD 3-Clause, see LICENSE. Original work (C) Alexander Blade.
+The CLEO+ port in `src/plus` is MIT, see LICENSE.CLEOPlus. Original work (C) Valdir da Costa Júnior.

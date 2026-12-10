@@ -7,8 +7,10 @@
 #include "text.h"
 #include "touch.h"
 #include "ui.h"
+#include "cleo_api.h"
 #include "shadowhook.h"
 #include "xdl.h"
+#include <algorithm>
 #include <link.h>
 #include <elf.h>
 
@@ -39,9 +41,10 @@ namespace core
 		ptr code;		// in script_code_buf
 		uint32_t code_size;
 		bool wait_passed;
+		bool clone;		// CLEO+'s STREAM_CUSTOM_SCRIPT_FROM_LABEL's: ends for good, unlike a file's
 		uint32_t context[32];
 
-		t_script() : handle(NULL), code(NULL), code_size(0), wait_passed(false) { memset(context, 0, sizeof(context)); }
+		t_script() : handle(NULL), code(NULL), code_size(0), wait_passed(false), clone(false) { memset(context, 0, sizeof(context)); }
 	};
 
 	std::vector<t_script *> scripts;
@@ -128,6 +131,7 @@ namespace core
 		scripts.clear();
 		text::init();
 		ui::delete_menu();
+		cleo::ResetPlus();
 		preload_script("menu", sa_menu_script, sizeof(sa_menu_script), false, 0);
 		uint32_t invokable_count = 0;
 		for (const std::string &fname : files)
@@ -175,6 +179,32 @@ namespace core
 		strncpy(cast<char *>(handle + SCRIPT_NAME), script->name.c_str(), 7);
 		return handle;
 	}
+
+	// A copy of the script running parent, from its label (a negative offset from the base IP, as in a CLEO file)
+	ptr start_script_at(ptr parent, int32_t label)
+	{
+		t_script *from = get_script_using_handle(parent);
+		if (!from || label > 0 || uint32_t(-label) >= from->code_size)
+			return NULL;
+		t_script *script = new t_script(*from);
+		script->invokable_id = -1;
+		script->clone = true;
+		script->wait_passed = true;
+		script->handle = start_script(script);
+		if (!script->handle)
+		{
+			delete script;
+			return NULL;
+		}
+		field<ptr>(script->handle, SCRIPT_IP) = script->code - label;
+		scripts.push_back(script);
+		return script->handle;
+	}
+
+	void (*CRunningScript__RemoveScriptFromList)(ptr thiz, ptr *list);
+	void (*CRunningScript__AddScriptToList)(ptr thiz, ptr *list);
+	void (*CRunningScript__ShutdownThisScript)(ptr thiz);
+	ptr *CTheScripts__pIdleScripts;
 
 	void launch_scripts()
 	{
@@ -320,13 +350,31 @@ namespace core
 			return false;
 		}
 		// the script's handle stays ours, so a .csi can be started again
+		if ((op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD) && script->clone)
+		{
+			// as 004E ends a game script: back to the idle list, its slot free again
+			utils::log("terminating a copy of script '%s'", script->name.c_str());
+			cleo::OnScriptEnd(handle);
+			scripts.erase(std::find(scripts.begin(), scripts.end(), script));
+			delete script;
+			CRunningScript__RemoveScriptFromList(handle, CTheScripts__pActiveScripts);
+			CRunningScript__AddScriptToList(handle, CTheScripts__pIdleScripts);
+			CRunningScript__ShutdownThisScript(handle);
+			return true;
+		}
 		if (op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD)
 		{
 			utils::log("terminating script '%s'", script->name.c_str());
+			cleo::OnScriptEnd(handle);
 			field<uint32_t>(handle, SCRIPT_WAKE_TIME) = 0xFFFFFFFF;
 			return true;
 		}
 		ip += 2;
+		if (cleo::Handler h = cleo::FindOpcode(op))
+		{
+			field<uint8_t>(handle, SCRIPT_NOT_FLAG) = op >> 15;
+			return h(handle) == cleo::OR_INTERRUPT;
+		}
 		if (custom_opcode(*script, op))
 			return false;
 		ip -= 2;
@@ -711,12 +759,20 @@ namespace core
 			!sym(ScriptParams, "ScriptParams") ||
 			!sym(CTheScripts__pActiveScripts, "_ZN11CTheScripts14pActiveScriptsE") ||
 			!sym(CTheScripts__StartNewScript, "_ZN11CTheScripts14StartNewScriptEPh") ||
+			!sym(CTheScripts__pIdleScripts, "_ZN11CTheScripts12pIdleScriptsE") ||
+			!sym(CRunningScript__RemoveScriptFromList, "_ZN14CRunningScript20RemoveScriptFromListEPPS_") ||
+			!sym(CRunningScript__AddScriptToList, "_ZN14CRunningScript15AddScriptToListEPPS_") ||
+			!sym(CRunningScript__ShutdownThisScript, "_ZN14CRunningScript18ShutdownThisScriptEv") ||
 			!sym(CRunningScript__GetPointerToScriptVariable, "_ZN14CRunningScript26GetPointerToScriptVariableEh") ||
 			!sym(CRunningScript__CollectParameters, "_ZN14CRunningScript17CollectParametersEs") ||
 			!sym(CRunningScript__UpdateCompareFlag, "_ZN14CRunningScript17UpdateCompareFlagEh") ||
 			!sym(OS_ScreenGetWidth, "_Z17OS_ScreenGetWidthv") ||
 			!sym(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv"))
 			return false;
+		if (cleo::init(game))
+			cleo::RegisterPlus();
+		else
+			utils::log("CLEO opcode interface: a game symbol is missing; CLEO+ opcodes off");
 		if (!redirect_command_loop())
 		{
 			utils::log("CRunningScript::Process: command loop not found");
@@ -765,4 +821,10 @@ namespace core
 
 	// a static object, so it runs after this file's globals are constructed
 	static struct Startup { Startup() { initialize(); } } startup;
+}
+
+namespace cleo
+{
+	ptr StartScriptAt(Thread parent, int32_t label) { return core::start_script_at(parent, label); }
+	bool Hook(const char *symbol, void *func, void *orig) { return core::hook(symbol, func, orig); }
 }

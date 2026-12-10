@@ -8,7 +8,7 @@ set(SH ${ML}/third_party/shadowhook/shadowhook/src/main/cpp)
 add_library(modloader SHARED IMPORTED)
 set_target_properties(modloader PROPERTIES IMPORTED_LOCATION ${ML}/build/libmodloader.so)
 
-add_library(CLEO SHARED src/core.cpp src/strutils.cpp src/text.cpp src/touch.cpp src/ui.cpp src/utils.cpp)
+add_library(CLEO SHARED src/core.cpp src/cleo_api.cpp src/plus/plus.cpp src/plus/math.cpp src/plus/list.cpp src/plus/memory.cpp src/plus/timer.cpp src/plus/strings.cpp src/plus/entity.cpp src/plus/world.cpp src/plus/intelligence.cpp src/plus/bones.cpp src/plus/events.cpp src/plus/drawing.cpp src/plus/SimplexNoise.cpp src/strutils.cpp src/text.cpp src/touch.cpp src/ui.cpp src/utils.cpp)
 target_include_directories(CLEO PRIVATE ${SH}/include ${SH}/third_party/xdl)
 target_compile_options(CLEO PRIVATE -fvisibility=hidden -Wno-deprecated-declarations)
 target_link_libraries(CLEO modloader log)
