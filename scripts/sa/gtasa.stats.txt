@@ -1,4 +1,4 @@
-{$CLEO .csa}
+{$CLEO .csi}
 
 /*
     Upgrades player's stats

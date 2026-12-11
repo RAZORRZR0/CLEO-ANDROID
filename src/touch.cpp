@@ -10,8 +10,10 @@ namespace touch
 	uint32_t touch_points[10] = {};
 	struct _state_point {uint32_t p, t;} touch_point_using_state[2][4] = {};
 
-	void touch_event(e_touch type, uint32_t num, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+	bool touch_event(e_touch type, uint32_t num, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 	{
+		if (ui::handle_touch(type, num, (float)x / w, (float)y / h))
+			return true;
 		x = (float)x / w * 100;
 		y = (float)y / h * 100;
 
@@ -42,8 +44,7 @@ namespace touch
 			touch_point_using_state[num][type].t = t;
 		}
 
-		if (type == TOUCH_DOWN)
-			ui::handle_touch((float)x / 100, (float)y / 100);
+		return false;
 	}
 
 	bool point_touched(uint32_t p)
@@ -66,6 +67,8 @@ namespace touch
 
 	bool point_slide_done(uint32_t p_from, uint32_t p_to, uint32_t mintime, uint32_t maxtime)
 	{
+		if (p_from == 4 && p_to == 6 && ui::take_open_request())	// the menu's swipe down, or a tap on the CLEO tab
+			return true;
 		uint32_t t = utils::get_tick_count();
 		for (int32_t i = 0; i < 2; i++)
 			if (touch_point_using_state[i][TOUCH_DOWN].p == p_from &&

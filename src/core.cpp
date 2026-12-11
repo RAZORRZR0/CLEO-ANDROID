@@ -31,6 +31,7 @@ namespace core
 	void *game;
 	uintptr_t image_base;
 	ptr exec_start; size_t exec_size;	// libGame.so code, for 0DDA
+	uint32_t image_size;				// libGame.so's mapped span, .bss included
 	std::string storage_dir;			// this plugin's Mod Loader folder, with a trailing slash
 
 	struct t_script
@@ -88,6 +89,9 @@ namespace core
 	{
 		if (correct_ib) return cast<ptr>(image_base + addr);
 		if ((addr & kLabelTag) == kLabelTag && (addr & ~kLabelTag) < kScriptBufSize) return script_code_buf + (addr & ~kLabelTag);
+		// 0DD1 gives offsets (a 64-bit address doesn't fit a script variable) and nothing is mapped this low on arm64:
+		// so scripts written for 32-bit CLEO, which add offsets to 0DD1's result and read with add_ib 0, still work
+		if (addr && addr < image_size) return cast<ptr>(image_base + addr);
 		return cast<ptr>(uintptr_t(addr));
 	}
 
@@ -132,6 +136,7 @@ namespace core
 		text::init();
 		ui::delete_menu();
 		cleo::ResetPlus();
+		cleo::ResetClassic();
 		preload_script("menu", sa_menu_script, sizeof(sa_menu_script), false, 0);
 		uint32_t invokable_count = 0;
 		for (const std::string &fname : files)
@@ -305,10 +310,18 @@ namespace core
 			if (t == TOUCH_DOWN && down[num]) t = TOUCH_HOLD;
 			down[num] = t == TOUCH_DOWN || t == TOUCH_HOLD;
 		}
+		// a finger the UI takes stays the UI's until it lifts; one the game saw first stays the game's
+		static bool ui_finger[10];
+		bool ours = num >= 0 && num < 10 && ui_finger[num];
 		int32_t w = OS_ScreenGetWidth(), h = OS_ScreenGetHeight();
-		if (w > 0 && h > 0)
-			touch::touch_event(t, num, x, y, w, h);
-		AND_TouchEvent_(type, num, x, y);
+		bool taken = w > 0 && h > 0 && touch::touch_event(t, num, x, y, w, h);
+		if (num >= 0 && num < 10)
+		{
+			if (t == TOUCH_DOWN) ui_finger[num] = ours = taken;
+			if (t == TOUCH_UP) ui_finger[num] = false;
+		}
+		if (!ours)
+			AND_TouchEvent_(type, num, x, y);
 	}
 
 	bool read_str_8byte(ptr handle, std::string &str)
@@ -320,6 +333,15 @@ namespace core
 	}
 
 	bool custom_opcode(t_script &script, uint16_t op);
+	ptr *CModelInfo__ms_modelInfoPtrs;
+
+	bool invokable_running(int32_t id)
+	{
+		for (t_script *s : scripts)
+			if (s->invokable_id == id)
+				return s->handle && field<uint32_t>(s->handle, SCRIPT_WAKE_TIME) != 0xFFFFFFFF;
+		return false;
+	}
 
 	// Every script command goes through here (Process's inlined copy of this is redirected to it in init_code)
 	bool (*CRunningScript__ProcessOneCommand_)(ptr thiz);
@@ -338,7 +360,7 @@ namespace core
 			script->wait_passed = true;
 			return true;
 		}
-		const uint16_t OP_KEY = 0xE1, OP_NOT_KEY = 0x80E1, OP_ENDTHREAD = 0x4E, OP_ENDCUSTOMTHREAD = 0x05DC;
+		const uint16_t OP_KEY = 0xE1, OP_NOT_KEY = 0x80E1, OP_ENDTHREAD = 0x4E, OP_ENDCUSTOMTHREAD = 0x05DC, OP_TERMINATE_CUSTOM = 0x0A93;
 		ptr &ip = field<ptr>(handle, SCRIPT_IP);
 		uint16_t op = *cast<uint16_t *>(ip);
 		// 00E1 with the touch point form reads the screen zones
@@ -350,7 +372,7 @@ namespace core
 			return false;
 		}
 		// the script's handle stays ours, so a .csi can be started again
-		if ((op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD) && script->clone)
+		if ((op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD || op == OP_TERMINATE_CUSTOM) && script->clone)
 		{
 			// as 004E ends a game script: back to the idle list, its slot free again
 			utils::log("terminating a copy of script '%s'", script->name.c_str());
@@ -362,7 +384,7 @@ namespace core
 			CRunningScript__ShutdownThisScript(handle);
 			return true;
 		}
-		if (op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD)
+		if (op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD || op == OP_TERMINATE_CUSTOM)
 		{
 			utils::log("terminating script '%s'", script->name.c_str());
 			cleo::OnScriptEnd(handle);
@@ -457,7 +479,14 @@ namespace core
 			int32_t *v = var(h);
 			int32_t *p = params(h, 3);
 			*v = 0;
-			memcpy(v, to_ptr(p[0], p[2]), std::min<uint32_t>(p[1], 4));
+			if (p[1] == 8)	// a pointer: into libGame.so it fits as an offset, which 0DDE and the add_ib 0 reads take
+			{
+				uintptr_t q;
+				memcpy(&q, to_ptr(p[0], p[2]), 8);
+				*v = q - image_base < image_size ? int32_t(q - image_base) : int32_t(q);
+			}
+			else
+				memcpy(v, to_ptr(p[0], p[2]), std::min<uint32_t>(p[1], 4));
 			return true;
 		}
 		case 0x0DD9: // write_mem
@@ -505,7 +534,7 @@ namespace core
 		case 0x0DDE: // call_func: "i" and "ref" go in x0-x7, "f" in s0-s7
 		{
 			int32_t *p = params(h, 2);
-			uintptr_t addr = uint32_t(p[0]) + (p[1] ? image_base : 0);
+			uintptr_t addr = uintptr_t(to_ptr(p[0], p[1]));
 			uint64_t ints[8] = {};
 			float floats[8] = {};
 			int ni = 0, nf = 0;
@@ -580,6 +609,16 @@ namespace core
 		}
 		case 0x0DE4: { int32_t *v = var(h); params(h, 1); *v = 0; return true; } // PSP controls
 		case 0x0DE5: { int32_t *v = var(h); params(h, 2); *v = 0; return true; }
+		case 0x0DE6: // draw_vehicle_picker model: the car spawner's controls and the model's name, for this frame
+		{
+			uint32_t model = params(h, 1)[0];
+			const uint16_t *name = NULL;
+			if (CModelInfo__ms_modelInfoPtrs && model < 20000)
+				if (ptr mi = CModelInfo__ms_modelInfoPtrs[model])
+					name = GetGxtEntry(cast<LPCSTR>(mi + 0x62), false);	// CVehicleModelInfo's game name key, as CCurrentVehicle reads it
+			ui::show_vehicle_picker(name);
+			return true;
+		}
 		case 0x0DEE: // invokable_script_stats
 		{
 			int32_t count = 0;
@@ -612,8 +651,10 @@ namespace core
 					field<uint32_t>(s->handle, SCRIPT_WAKE_TIME) = 0;
 					*v = 1;
 				} else
-				{
-					utils::log("invokable script '%s' already running", s->name.c_str());
+				{	// a second tap stops it: menu scripts that loop become toggles
+					utils::log("stopping invokable script '%s'", s->name.c_str());
+					cleo::OnScriptEnd(s->handle);
+					field<uint32_t>(s->handle, SCRIPT_WAKE_TIME) = 0xFFFFFFFF;
 					*v = 2;
 				}
 				return true;
@@ -638,9 +679,13 @@ namespace core
 			std::string titleclose = data;
 			data += titleclose.size() + 1;
 			std::vector<wide_string> items;
+			std::vector<int32_t> ids;	// the main menu's items are CSI_<id>: show which of those scripts run
 			while (*data && item_count)
 			{
 				std::string a_item = data;
+				int32_t id = -1;
+				if (sscanf(a_item.c_str(), "CSI_%d", &id) != 1) id = -1;
+				ids.push_back(id);
 				data += a_item.size() + 1;
 				wide_string w_item = strutils::wstr_from_ansi(a_item.c_str());
 				if (bItemsUseGxt)
@@ -654,7 +699,7 @@ namespace core
 				items.push_back(w_item);
 				item_count--;
 			}
-			ui::create_menu(title, titleclose, items);
+			ui::create_menu(title, titleclose, items, ids, invokable_running);
 			return true;
 		}
 		case 0x0DF3: ui::delete_menu(); return true;
@@ -674,7 +719,7 @@ namespace core
 	// libGame.so's build ID and its code segment
 	bool find_game()
 	{
-		struct ctx { bool match; uintptr_t base; ptr exec; size_t size; } c = {};
+		struct ctx { bool match; uintptr_t base; ptr exec; size_t size; uint32_t span; } c = {};
 		dl_iterate_phdr([](dl_phdr_info *info, size_t, void *out) -> int {
 			if (!info->dlpi_name || !strstr(info->dlpi_name, "libGame.so")) return 0;
 			ctx &c = *cast<ctx *>(out);
@@ -682,6 +727,7 @@ namespace core
 			for (int i = 0; i < info->dlpi_phnum; i++)
 			{
 				const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+				if (ph.p_type == PT_LOAD) c.span = std::max<uint32_t>(c.span, uint32_t(ph.p_vaddr + ph.p_memsz));
 				if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && !c.exec)
 				{
 					c.exec = cast<ptr>(info->dlpi_addr + ph.p_vaddr);
@@ -703,6 +749,7 @@ namespace core
 		image_base = c.base;
 		exec_start = c.exec;
 		exec_size = c.size;
+		image_size = c.span;
 		return c.match;
 	}
 
@@ -755,6 +802,7 @@ namespace core
 
 	bool init_code()
 	{
+		sym(CModelInfo__ms_modelInfoPtrs, "_ZN10CModelInfo16ms_modelInfoPtrsE");	// optional: 0DE6 shows names when found
 		if (!sym(CTimer__m_snTimeInMilliseconds, "_ZN6CTimer22m_snTimeInMillisecondsE") ||
 			!sym(ScriptParams, "ScriptParams") ||
 			!sym(CTheScripts__pActiveScripts, "_ZN11CTheScripts14pActiveScriptsE") ||
@@ -770,7 +818,10 @@ namespace core
 			!sym(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv"))
 			return false;
 		if (cleo::init(game))
+		{
+			cleo::RegisterClassic(game);
 			cleo::RegisterPlus();
+		}
 		else
 			utils::log("CLEO opcode interface: a game symbol is missing; CLEO+ opcodes off");
 		if (!redirect_command_loop())
@@ -826,5 +877,10 @@ namespace core
 namespace cleo
 {
 	ptr StartScriptAt(Thread parent, int32_t label) { return core::start_script_at(parent, label); }
+	uint32_t LabelHandle(ptr p) { return core::kLabelTag | uint32_t(p - core::script_code_buf); }
+	const std::string &StorageDir() { return core::storage_dir; }
+	uint16_t *GxtText(const char *key) { return core::GetGxtEntry(key, true); }
+	void AddGxt(const char *key, const char *text) { text::add_gxt_entry(key, text); }
+	void RemoveGxt(const char *key) { text::remove_gxt_entry(key); }
 	bool Hook(const char *symbol, void *func, void *orig) { return core::hook(symbol, func, orig); }
 }

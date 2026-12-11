@@ -1,4 +1,4 @@
-{$CLEO .csa}
+{$CLEO .csi}
 
 /*
     Regenerates player's health

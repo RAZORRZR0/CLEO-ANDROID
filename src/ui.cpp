@@ -4,6 +4,8 @@
 #include "strutils.h"
 #include "shadowhook.h"
 #include "xdl.h"
+#include <algorithm>
+#include <cmath>
 
 namespace ui
 {
@@ -14,18 +16,8 @@ namespace ui
 		eAlignRight
 	};
 
-	enum eStyle
-	{
-		eStyleSimple,
-		eStyleClassic,
-		eStyleSpecial
-	};
-
 	void on_draw();
 
-	uint8_t menu_arrow_color[4] = { 55, 127, 175, 100 };
-	uint8_t menu_arrow_selected_alpha = 180;
-	uint8_t menu_selected_item_font_color[4] = { 40, 235, 24, 255 };
 
 	// @CSprite2d::Draw2DPolygon
 	void (*CSprite2d__Draw2DPolygon)(float, float, float, float, float, float, float, float, uint8_t *);
@@ -87,350 +79,321 @@ namespace ui
 								 trans_x(bottomleftx), trans_y(bottomlefty), trans_x(bottomrightx), trans_y(bottomrighty), rgba);
 	}
 
-	void print_string(uint16_t *str, float x, float y, eAlign align, float scalex, float scaley, uint8_t *rgba, eStyle style)
-	{
-		// save current font settings
-		_CFont__Details	*fd = CFont__Details;
-		_CFont__Details fdbcp = *fd;
-		// align
-		fd->m_bCentre = align == eAlignCenter;
-		fd->m_bLeftJustify = align == eAlignLeft;
-		fd->m_bRightJustify = align == eAlignRight;
-		// style
-		switch (style)
-		{
-		case eStyleClassic:
-			CFont__SetFontStyle(3);
-			scalex *= 1.9;
-			scaley *= 1.5;
-			break;
-		case eStyleSimple:
-			CFont__SetFontStyle(2);
-			scalex *= 1.4;
-			scaley *= 1.3;
-			break;
-		case eStyleSpecial:
-			CFont__SetFontStyle(0);
-			break;
-		}
-		fd->m_fScaleX = scalex;
-		fd->m_fScaleY = scaley;
-		memcpy(&fd->m_dwColor, rgba, 4);
-		fd->m_bBackground = false;
-		fd->m_bFlash = false;
-		fd->m_bProp = true;
-		fd->m_bDropShadowPosition = 1;
-		fd->m_bEdge1 = 0;
-		fd->m_bEdge2 = 0;
-		fd->m_dwDropColor = 0xFF000000;
-		CFont__PrintString(trans_x(x), trans_y(y), str);
-		// restore font settings
-		*fd = fdbcp;
-	}
-
-	// arrow
-
 	static uint16_t unistr[512];
-	uint16_t *ansi_to_unicode(LPCSTR str, bool localize = false)
+	uint16_t *ansi_to_unicode(LPCSTR str)
 	{
-	    strutils::wstr_from_ansi(unistr, str);
-	    return unistr;
+		strutils::wstr_from_ansi(unistr, str);
+		return unistr;
 	}
 
-	// draws arrow, length is 0..1
-	void draw_arrow(float length)
+	// Drawing in the HUD's language: dark translucent fills, thin white outlines, round buttons, the game's fonts.
+	// Sizes are in screen heights (h) so they stay square on any aspect ratio; x and y are still 0..1 of the screen.
+	float aspect() { return float(OS_ScreenGetWidth()) / float(OS_ScreenGetHeight()); }
+	float hx(float h) { return h / aspect(); }	// a width of h screen heights, in screen widths
+
+	void rect(float x1, float y1, float x2, float y2, const uint8_t *c)
 	{
-		uint8_t arrow_color[4] = { 255, 10, 10, 190 };
-		float width = 0.08, top = 0.15, left = 0.5 - width / 2, h = length / 1.75;
-		draw_poly(left, top, left + width, top, left, top + h, left + width, top + h, arrow_color);
-		float aextent = 0.027, awidth = 0.12;
-		draw_poly(left - aextent, top + h, left + width + aextent, top + h, 0.5, top + h + awidth, 0.5, top + h + awidth, arrow_color);
-		uint8_t font_color[4] = { 252, 250, 250, 255 };
-		print_string(ansi_to_unicode("OPEN CLEO MENU", true), 0.5, top - 0.05, eAlignCenter, 0.65, 1.5, font_color, eStyleClassic);
+		draw_poly(x1, y1, x2, y1, x1, y2, x2, y2, const_cast<uint8_t *>(c));
 	}
 
-	uint32_t arrow_draw_until_time;		// time in ticks til arrow must be drawn
-	uint32_t arrow_frames;				// indicates arrow current draw stage
+	void outline(float x1, float y1, float x2, float y2, float t, const uint8_t *c)	// t in screen heights
+	{
+		rect(x1, y1, x2, y1 + t, c); rect(x1, y2 - t, x2, y2, c);
+		rect(x1, y1 + t, x1 + hx(t), y2 - t, c); rect(x2 - hx(t), y1 + t, x2, y2 - t, c);
+	}
 
-	// shows arrow, called from scripts
+	void disc(float cx, float cy, float r, const uint8_t *c)	// r in screen heights
+	{
+		const int n = 28;
+		for (int i = 0; i < n; i++)
+		{
+			float a = 2 * M_PI * i / n, b = 2 * M_PI * (i + 1) / n;
+			float x1 = cx + hx(r * cosf(a)), y1 = cy + r * sinf(a), x2 = cx + hx(r * cosf(b)), y2 = cy + r * sinf(b);
+			draw_poly(cx, cy, x1, y1, cx, cy, x2, y2, const_cast<uint8_t *>(c));
+		}
+	}
+
+	void bar(float x1, float y1, float x2, float y2, float t, const uint8_t *c)	// a line t screen heights thick
+	{
+		float dx = (x2 - x1) * aspect(), dy = y2 - y1, len = sqrtf(dx * dx + dy * dy);
+		float nx = hx(-dy / len * t / 2), ny = dx / len * t / 2;
+		draw_poly(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x1 - nx, y1 - ny, x2 - nx, y2 - ny, const_cast<uint8_t *>(c));
+	}
+
+	const uint8_t kWhite[4] = { 255, 255, 255, 255 }, kDim[4] = { 0, 0, 0, 110 }, kPanel[4] = { 0, 0, 0, 205 },
+				  kLine[4] = { 255, 255, 255, 40 }, kBorder[4] = { 255, 255, 255, 38 }, kPress[4] = { 255, 255, 255, 26 },
+				  kOn[4] = { 54, 154, 64, 255 }, kSoft[4] = { 255, 255, 255, 150 };
+	enum { kFontPricedown = 3, kFontMenu = 2 };
+
+	void text(const uint16_t *str, float x, float y, eAlign align, float size, const uint8_t *c, uint8_t font)
+	{	// size: the cap height in screen heights, roughly
+		_CFont__Details *fd = CFont__Details, saved = *fd;
+		fd->m_bCentre = align == eAlignCenter; fd->m_bLeftJustify = align == eAlignLeft; fd->m_bRightJustify = align == eAlignRight;
+		CFont__SetFontStyle(font);
+		fd->m_fScaleY = size * 48;
+		fd->m_fScaleX = fd->m_fScaleY * (font == kFontPricedown ? 0.55f : 0.5f);
+		memcpy(&fd->m_dwColor, c, 4);
+		fd->m_bBackground = false; fd->m_bFlash = false; fd->m_bProp = true;
+		fd->m_bDropShadowPosition = 0; fd->m_bEdge1 = 1; fd->m_bEdge2 = 1; fd->m_dwDropColor = 0xFF000000;
+		fd->m_fWrapx = 9999; fd->m_fCentreSize = 9999; fd->m_fRightJustifyWrap = 0;
+		CFont__PrintString(trans_x(x), trans_y(y), const_cast<uint16_t *>(str));
+		*fd = saved;
+	}
+
+	// the "CLEO" tab: shown for a few seconds after loading; tapping it opens the menu like the swipe down does
+
+	uint32_t tab_until;					// tick count when the tab goes
+	bool tab_tapped;					// read once by the menu script's swipe check
+	const float kTabW = 0.30f, kTabH = 0.085f, kTabTop = 0.02f;	// in screen heights
+
 	void show_arrow()
 	{
-		static bool bShowArrow = true;	// arrow shows only at start
-		if (bShowArrow)
-		{
-			bShowArrow = false;
-			const uint32_t arrow_draw_time = 7000;
-			arrow_draw_until_time = utils::get_tick_count() + arrow_draw_time;
-			arrow_frames = 0;
-		}
+		static bool shown;				// only once, at the start
+		if (!shown) { shown = true; tab_until = utils::get_tick_count() + 8000; }
 	}
+	void hide_arrow() { tab_until = 0; }
+	bool take_open_request() { bool t = tab_tapped; tab_tapped = false; return t; }
 
-	// hides arrow, called from scripts
-	void hide_arrow()
+	void draw_tab()
 	{
-		arrow_draw_until_time = 0;
-		arrow_frames = 0;
+		uint32_t now = utils::get_tick_count();
+		if (now >= tab_until) return;
+		float fade = std::min(1.0f, (tab_until - now) / 600.0f);	// fades out over its last 0.6 s
+		uint8_t fill[4] = { 0, 0, 0, uint8_t(170 * fade) }, line[4] = { 255, 255, 255, uint8_t(170 * fade) },
+				white[4] = { 255, 255, 255, uint8_t(255 * fade) };
+		float w = hx(kTabW), x1 = 0.5f - w / 2, x2 = 0.5f + w / 2, y1 = kTabTop, y2 = kTabTop + kTabH;
+		rect(x1, y1, x2, y2, fill);
+		outline(x1, y1, x2, y2, 0.003f, line);
+		text(ansi_to_unicode("CLEO"), 0.5f - hx(0.035f), y1 + 0.018f, eAlignCenter, 0.05f, white, kFontPricedown);
+		float cx = 0.5f + hx(0.09f), cy = y1 + kTabH / 2;	// a chevron pointing down: swipe or tap
+		bar(cx - hx(0.018f), cy - 0.01f, cx, cy + 0.01f, 0.006f, white);
+		bar(cx, cy + 0.01f, cx + hx(0.018f), cy - 0.01f, 0.006f, white);
 	}
 
-	// menu
+	// menu: a scrolling list; a clean tap on a row picks it, a drag scrolls
 
-	std::string menu_name;								// title
-	std::string menu_close_name;						// close button title
-	std::vector<wide_string> menu_items;				// item names
-	int32_t menu_active_page = -1;						// active page index, -1 when menu is not active
-	int32_t menu_active_item = -1;						// active item index in menu_items
-	int32_t menu_page_count;							// total page count, set on create
-	int32_t menu_selected_item;							// selected item index in menu_items, updated on touch handle
-	uint32_t menu_selected_item_time;					// time in ticks when menu_selected_item was selected
-	const int32_t menu_items_per_page = 8;				// max items per page
-	int32_t menu_arrow_left_highlight_frames_left;		// frames to draw left arrow highlighted
-	int32_t menu_arrow_right_highlight_frames_left;		// frames to draw right arrow highlighted
-	int32_t menu_item_highlight_frames_left;			// frames to draw selected item highlighted
-	const int32_t menu_highlight_frames = 3;			// frame count for highlight to be active
-	// updated on draw
-	float menu_close_points[4];							// close button rect coords					[x1,y1,x2,y2]
-	float menu_arrow_left_points[8];					// left arrow coords for checking touches 	[x1,y1,x2,y2] * 4
-	float menu_arrow_right_points[8];					// right arrow coords for checking touches 	[x1,y1,x2,y2] * 4
-	float menu_item_points[menu_items_per_page * 4];	// item coords for checking touches 		[x1,y1,x2,y2] * menu_items_per_page
-	uint32_t menu_item_points_current;					// current page item count
-	uint32_t hud_draw_time;
+	std::string menu_name;
+	std::vector<wide_string> menu_items;
+	std::vector<int32_t> menu_item_ids;	// the menu script's id for each row of the main menu, -1 otherwise
+	bool (*menu_item_on)(int32_t id);	// is that script running
+	bool menu_open;
+	int32_t menu_scroll;				// first row shown
+	int32_t menu_selected_item = -1;	// what the script reads: a row, or -2 to close
+	uint32_t menu_selected_item_time;
 
-	// creates menu, called from scripts
-	void create_menu(std::string name, std::string closename, std::vector<wide_string> &items)
+	// layout, in screen heights from the panel's top and left
+	const float kPanelW = 1.10f, kPanelTop = 0.07f, kPanelBottom = 0.93f, kHeaderH = 0.15f, kRowMinH = 0.105f, kPad = 0.04f,
+				kFooterH = 0.065f;
+	float panel_x1() { return 0.5f - hx(kPanelW) / 2; }
+	float panel_x2() { return 0.5f + hx(kPanelW) / 2; }
+	bool has_footer() { return !menu_item_ids.empty(); }
+	float list_top() { return kPanelTop + kHeaderH; }
+	float list_bottom() { return kPanelBottom - (has_footer() ? kFooterH : 0.01f); }
+	int32_t rows_visible() { return std::max(1, int32_t((list_bottom() - list_top()) / kRowMinH)); }
+	float row_h() { return (list_bottom() - list_top()) / rows_visible(); }	// whole rows fill the list: no dead band
+	int32_t max_scroll() { return std::max(0, int32_t(menu_items.size()) - rows_visible()); }
+	float close_cx() { return panel_x2() - hx(kHeaderH / 2); }
+	float close_cy() { return kPanelTop + kHeaderH / 2; }
+	const float kCloseR = 0.042f;
+
+	// the finger on the menu
+	struct { bool down; int32_t num; float x0, y0; int32_t scroll0, row; bool dragging, on_close, outside; } finger;
+
+	void create_menu(std::string name, std::string, std::vector<wide_string> &items, std::vector<int32_t> &ids,
+					 bool (*item_on)(int32_t))
 	{
 		menu_name = name;
-		menu_close_name = closename;
 		menu_items = items;
-		menu_active_page = 0;
-		menu_active_item = 0;
+		menu_item_ids = ids;
+		menu_item_on = item_on;
+		bool any = false;
+		for (int32_t id : ids) any |= id >= 0;
+		if (!any) menu_item_ids.clear();
+		menu_open = true;
+		menu_scroll = 0;
 		menu_selected_item = -1;
 		menu_selected_item_time = 0;
-		menu_arrow_left_highlight_frames_left = 0;
-		menu_arrow_right_highlight_frames_left = 0;
-		menu_item_highlight_frames_left = 0;
-		menu_page_count = menu_items.size() / menu_items_per_page;
-		if (menu_items.size() % menu_items_per_page)
-			menu_page_count++;
+		finger = {};
 	}
 
-	// get menu touched item index
-	// resets touch state
-	// returns -1 if no menu touch occured, -2 for close button, 0 and above for item indexes
-	// maxtime - touch valid time
+	// -1 when nothing was picked, -2 for close, else the row; maxtime: how long a pick stays valid
 	int32_t get_menu_touched_item_index(uint32_t maxtime)
 	{
 		if (utils::get_tick_count() < menu_selected_item_time + maxtime)
 		{
-			// utils::log("menu_selected_item %d", menu_selected_item);
-			menu_selected_item_time = 0; // reset touch state
+			menu_selected_item_time = 0;
 			return menu_selected_item;
 		}
 		return -1;
 	}
 
-	// deletes menu, called from scripts or on restart
 	void delete_menu()
 	{
-		menu_active_page = -1;
-		menu_active_item = -1;
+		menu_open = false;
 		menu_selected_item = -1;
 		menu_selected_item_time = 0;
-		menu_page_count = 0;
+		finger = {};
 	}
 
-	void set_menu_active_item_index(int32_t index)
+	// scripts save and restore the scroll position with these
+	void set_menu_active_item_index(int32_t index) { menu_scroll = std::max(0, std::min(index, max_scroll())); }
+	int32_t get_menu_active_item_index() { return menu_open ? menu_scroll : -1; }
+	bool menu_active() { return menu_open; }
+
+	void pick(int32_t item)
 	{
-		if (index >= 0 && index < menu_items.size())
+		menu_selected_item = item;
+		menu_selected_item_time = utils::get_tick_count();
+	}
+
+	int32_t row_at(float x, float y)
+	{
+		if (x < panel_x1() || x > panel_x2() || y < list_top() || y >= list_top() + rows_visible() * row_h()) return -1;
+		int32_t r = menu_scroll + int32_t((y - list_top()) / row_h());
+		return r < int32_t(menu_items.size()) ? r : -1;
+	}
+
+	bool on_close(float x, float y)
+	{
+		float dx = (x - close_cx()) * aspect(), dy = y - close_cy();
+		return dx * dx + dy * dy < (kCloseR * 1.6f) * (kCloseR * 1.6f);	// a generous target
+	}
+
+	// every touch goes here first; true when the menu or the tab took it (then the game doesn't get it)
+	bool handle_touch(e_touch type, uint32_t num, float x, float y)
+	{
+		if (!menu_open)
 		{
-			menu_active_item = index;
-			menu_active_page = menu_active_item / menu_items_per_page;
-		}
-	}
-
-	int32_t get_menu_active_item_index()
-	{
-		return menu_active_item;
-	}
-	
-	// checks if coords are inside properly defined rect
-	bool coords_inside_rect(float x, float y, float x1, float y1, float x2, float y2)
-	{
-		return (x >= x1 && y >= y1 && x <= x2 && y <= y2);
-	}
-
-	// checks if coords are approximately inside 2d poly with 4 verts
-	bool coords_approx_inside_rect(float x, float y, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4)
-	{
-		float center_x = (x1 + x2 + x3 + x4) / 4, center_y = (y1 + y2 + y3 + y4) / 4;
-		float radius = sqrt((x1 - center_x) * (x1 - center_x) + (y1 - center_y) * (y1 - center_y));
-		radius += radius / 2;
-
-		float dist = sqrt((x - center_x) * (x - center_x) + (y - center_y) * (y - center_y));
-		return dist < radius;
-	}
-
-	// handles touches, called in @touch::touch_event()
-	void handle_touch(float x, float y)
-	{
-		// check if menu is active
-		if (menu_active_page == -1) return;
-		// items
-		for (int32_t i = 0; i < menu_item_points_current; i++)
-		{
-			if (coords_inside_rect(x, y, menu_item_points[i * 4], menu_item_points[i * 4 + 1], menu_item_points[i * 4 + 2], menu_item_points[i * 4 + 3]))
+			if (type == TOUCH_DOWN && utils::get_tick_count() < tab_until)
 			{
-				menu_selected_item = menu_active_page * menu_items_per_page + i;
-				menu_selected_item_time = utils::get_tick_count();
-				menu_item_highlight_frames_left = menu_highlight_frames;
-				return;
+				float w = hx(kTabW) / 2 + hx(0.03f);
+				if (fabsf(x - 0.5f) < w && y < kTabTop + kTabH + 0.04f) { tab_tapped = true; tab_until = 0; return true; }
 			}
+			return false;
 		}
-		// close button
-		if (coords_inside_rect(x, y, menu_close_points[0], menu_close_points[1], menu_close_points[2], menu_close_points[3]))
+		if (type == TOUCH_DOWN)
 		{
-			menu_selected_item = -2;
-			menu_selected_item_time = utils::get_tick_count();
-			return;
+			if (finger.down) return true;	// one finger drives the menu
+			bool outside = x < panel_x1() || x > panel_x2() || y < kPanelTop || y > kPanelBottom;
+			finger = { true, int32_t(num), x, y, menu_scroll, row_at(x, y), false, on_close(x, y), outside };
+			return true;
 		}
-		// arrows
-		if (menu_page_count > 1)
+		if (!finger.down || int32_t(num) != finger.num) return true;
+		if (type == TOUCH_HOLD)
 		{
-			if (coords_approx_inside_rect(x, y, menu_arrow_left_points[0], menu_arrow_left_points[1], menu_arrow_left_points[2], menu_arrow_left_points[3],
-												menu_arrow_left_points[4], menu_arrow_left_points[5], menu_arrow_left_points[6], menu_arrow_left_points[7]))
-			{
-				if (menu_active_page-- == 0)
-					menu_active_page = menu_page_count - 1;
-				menu_active_item = menu_active_page * menu_items_per_page; // compat
-				menu_arrow_left_highlight_frames_left = menu_highlight_frames;
-				return;
-			}
-			if (coords_approx_inside_rect(x, y, menu_arrow_right_points[0], menu_arrow_right_points[1], menu_arrow_right_points[2], menu_arrow_right_points[3],
-												menu_arrow_right_points[4], menu_arrow_right_points[5], menu_arrow_right_points[6], menu_arrow_right_points[7]))
-			{
-				if (menu_active_page++ == menu_page_count - 1)
-					menu_active_page = 0;
-				menu_active_item = menu_active_page * menu_items_per_page; // compat
-				menu_arrow_right_highlight_frames_left = menu_highlight_frames;
-				return;
-			}
+			float dy = y - finger.y0;
+			if (!finger.dragging && fabsf(dy) > 0.025f) finger.dragging = true;
+			if (finger.dragging && !finger.outside)
+				menu_scroll = std::max(0, std::min(finger.scroll0 - int32_t(lroundf(dy / row_h())), max_scroll()));
+			return true;
 		}
+		if (type == TOUCH_UP)
+		{
+			if (!finger.dragging)
+			{
+				if (finger.on_close && on_close(x, y)) pick(-2);
+				else if (finger.outside && (x < panel_x1() || x > panel_x2() || y < kPanelTop || y > kPanelBottom)) pick(-2);
+				else if (finger.row >= 0 && row_at(x, y) == finger.row) pick(finger.row);
+			}
+			finger.down = false;
+		}
+		return true;
 	}
 
-	// menu must be active in order this to be called
 	void draw_menu()
 	{
-		// draw rect
-		float width = 0.3, height = 0.8, top = 0.12, left = 0.5 - width / 2;
-		uint8_t rect_color[4] = { 55, 127, 175, 150 };
-		draw_poly(left, top, left + width, top, left, top + height, left + width, top + height, rect_color);
-		// draw title
-		uint8_t font_color[4] = { 252, 250, 250, 255 };
-		print_string(ansi_to_unicode(menu_name.c_str()), 0.5, top - 0.03, eAlignCenter, 0.8, 1.8, font_color, eStyleClassic);
-		// draw close button
-		menu_close_points[0] = 0.2;
-		menu_close_points[1] = 0.87;
-		menu_close_points[2] = menu_close_points[0] + 0.1;
-		menu_close_points[3] = menu_close_points[1] + 0.1;
-		//draw_poly(menu_close_points[0], menu_close_points[1], menu_close_points[2], menu_close_points[1],
-		//		  menu_close_points[0], menu_close_points[3], menu_close_points[2], menu_close_points[3], rect_color);
-		print_string(ansi_to_unicode(menu_close_name.c_str()), menu_close_points[0], menu_close_points[1], eAlignLeft, 0.6, 1.6, font_color, eStyleClassic);
-		// draw page num if needed
-		if (menu_page_count > 1)
+		float x1 = panel_x1(), x2 = panel_x2();
+		rect(0, 0, 1, 1, kDim);
+		rect(x1, kPanelTop, x2, kPanelBottom, kPanel);
+		outline(x1, kPanelTop, x2, kPanelBottom, 0.003f, kBorder);
+		// header: the title, the close button
+		text(ansi_to_unicode(menu_name.c_str()), x1 + hx(kPad), kPanelTop + 0.035f, eAlignLeft, 0.075f, kWhite, kFontPricedown);
+		bool close_down = finger.down && finger.on_close && !finger.dragging;
+		uint8_t ring[4] = { 255, 255, 255, 230 }, fill[4] = { 0, 0, 0, uint8_t(close_down ? 120 : 200) };
+		disc(close_cx(), close_cy(), kCloseR, ring);
+		disc(close_cx(), close_cy(), kCloseR - 0.005f, close_down ? kPress : fill);
+		float k = kCloseR * 0.42f;
+		bar(close_cx() - hx(k), close_cy() - k, close_cx() + hx(k), close_cy() + k, 0.007f, kWhite);
+		bar(close_cx() - hx(k), close_cy() + k, close_cx() + hx(k), close_cy() - k, 0.007f, kWhite);
+		rect(x1 + hx(kPad), list_top() - 0.003f, x2 - hx(kPad), list_top(), kBorder);
+		// rows
+		int32_t n = std::min(rows_visible(), int32_t(menu_items.size()) - menu_scroll);
+		for (int32_t i = 0; i < n; i++)
 		{
-			char str[32];
-			sprintf(str, "%d of %d", menu_active_page + 1, menu_page_count);
-			print_string(ansi_to_unicode(str), 0.61, top + 0.04, eAlignCenter, 0.4f, 0.8f, font_color, eStyleSimple);
+			int32_t item = menu_scroll + i;
+			float y = list_top() + i * row_h();
+			if (finger.down && !finger.dragging && finger.row == item)
+				rect(x1 + 0.003f, y, x2 - 0.003f, y + row_h(), kPress);
+			if (i) rect(x1 + hx(kPad), y, x2 - hx(kPad), y + 0.0015f, kLine);
+			text(menu_items[item].c_str(), x1 + hx(kPad), y + row_h() / 2 - 0.0175f, eAlignLeft, 0.042f, kWhite, kFontMenu);
+			if (item < int32_t(menu_item_ids.size()) && menu_item_ids[item] >= 0 && menu_item_on && menu_item_on(menu_item_ids[item]))
+			{	// a pill: this script is running, a tap stops it
+				float pw = hx(0.12f), px2 = x2 - hx(kPad) - hx(0.02f), py1 = y + row_h() / 2 - 0.026f, py2 = y + row_h() / 2 + 0.026f;
+				rect(px2 - pw, py1, px2, py2, kOn);
+				text(ansi_to_unicode("ON"), px2 - pw / 2, py1 + 0.026f - 0.0142f, eAlignCenter, 0.034f, kWhite, kFontMenu);
+			}
 		}
-		// draw items
-		if (menu_active_page < 0 || menu_active_page > menu_page_count - 1)
-			menu_active_page = 0;
-		int32_t start_item = menu_active_page * menu_items_per_page;
-		int32_t menu_items_this_page = (start_item + menu_items_per_page > menu_items.size()) ? menu_items.size() - start_item : menu_items_per_page;
-		top = 0.2;
-		menu_item_points_current = menu_items_this_page;
-		for (int32_t i = 0; i < menu_items_this_page; i++)
+		// a scroll bar when the list is longer than the panel
+		if (max_scroll() > 0)
 		{
-			uint8_t font_color[4] = { 252, 250, 250, 255 };
-			if (menu_selected_item == start_item + i && menu_item_highlight_frames_left)
-			{
-				memcpy(font_color, menu_selected_item_font_color, sizeof(font_color));
-				menu_item_highlight_frames_left--;
-			}
-
-			print_string((uint16_t *)menu_items[start_item + i].c_str(), 0.5, top, eAlignCenter, 0.5, 1.5, font_color, eStyleSimple);
-			top += 0.01;
-			menu_item_points[i * 4] = 0.5 - width / 2.5;
-			menu_item_points[i * 4 + 1] = top;
-			top += 0.07;
-			menu_item_points[i * 4 + 2] = 0.5 + width / 2.5;
-			menu_item_points[i * 4 + 3] = top;
-			top += 0.01;
+			float top = list_top() + 0.01f, h = rows_visible() * row_h() - 0.02f, bx = x2 - hx(0.018f);
+			float th = std::max(0.05f, h * rows_visible() / menu_items.size()), ty = top + (h - th) * menu_scroll / max_scroll();
+			rect(bx, top, bx + hx(0.006f), top + h, kLine);
+			rect(bx, ty, bx + hx(0.006f), ty + th, kSoft);
 		}
-		// draw arrows if needed
-		if (menu_page_count > 1)
-		{
-			// left arrow
-			float awidth = 0.08, aheight = 0.2, aextent = 0.015, right = left + width;
-			uint8_t arrow_left_color[4];
-			memcpy(arrow_left_color, menu_arrow_color, sizeof(menu_arrow_color));
-			if (menu_arrow_left_highlight_frames_left)
-			{
-				arrow_left_color[3] = menu_arrow_selected_alpha;
-				menu_arrow_left_highlight_frames_left--;
-			}
-			menu_arrow_left_points[0] = left - awidth - aextent;
-			menu_arrow_left_points[1] = 0.5;
-			menu_arrow_left_points[2] = left - aextent;
-			menu_arrow_left_points[3] = 0.5 - aheight / 2;
-			menu_arrow_left_points[4] = left - aextent;
-			menu_arrow_left_points[5] = 0.5 + aheight / 2;
-			menu_arrow_left_points[6] = left - awidth - aextent;
-			menu_arrow_left_points[7] = 0.5;
-			draw_poly(menu_arrow_left_points[0], menu_arrow_left_points[1], menu_arrow_left_points[2], menu_arrow_left_points[3],
-					  menu_arrow_left_points[6], menu_arrow_left_points[7],
-					  menu_arrow_left_points[4], menu_arrow_left_points[5],
-					  arrow_left_color);
-			// right arrow
-			uint8_t arrow_right_color[4];
-			memcpy(arrow_right_color, menu_arrow_color, sizeof(menu_arrow_color));
-			if (menu_arrow_right_highlight_frames_left)
-			{
-				arrow_right_color[3] = menu_arrow_selected_alpha;
-				menu_arrow_right_highlight_frames_left--;
-			}
-			menu_arrow_right_points[0] = right + awidth + aextent;
-			menu_arrow_right_points[1] = 0.5;
-			menu_arrow_right_points[2] = right + aextent;
-			menu_arrow_right_points[3] = 0.5 - aheight / 2;
-			menu_arrow_right_points[4] = right + aextent;
-			menu_arrow_right_points[5] = 0.5 + aheight / 2;
-			menu_arrow_right_points[6] = right + awidth + aextent;
-			menu_arrow_right_points[7] = 0.5;
-			draw_poly(menu_arrow_right_points[0], menu_arrow_right_points[1], menu_arrow_right_points[2], menu_arrow_right_points[3],
-					  menu_arrow_right_points[6], menu_arrow_right_points[7],
-					  menu_arrow_right_points[4], menu_arrow_right_points[5],
-					  arrow_right_color);
-		}
+		if (has_footer())
+			text(ansi_to_unicode("Tap to start, tap again to stop"), 0.5f, kPanelBottom - kFooterH + 0.018f, eAlignCenter,
+				 0.03f, kSoft, kFontMenu);
 	}
 
-	// common
+	// the vehicle picker's controls, drawn on the screen zones the car spawner reads (see gtasa.car_spawn.txt):
+	// previous and next on the middle left and right, spawn in the centre, close at the bottom left
+
+	wide_string picker_name;
+	uint32_t picker_until;			// drawn while the script keeps asking for it
+
+	void show_vehicle_picker(const uint16_t *name)
+	{
+		picker_name = name ? name : (const uint16_t *)u"";
+		picker_until = utils::get_tick_count() + 250;
+	}
+
+	void round_button(float cx, float cy, float r, bool pressed)
+	{
+		uint8_t ring[4] = { 255, 255, 255, 230 }, fill[4] = { 0, 0, 0, 170 };
+		disc(cx, cy, r, ring);
+		disc(cx, cy, r - 0.005f, pressed ? kPress : fill);
+	}
+
+	void draw_picker()
+	{
+		if (utils::get_tick_count() >= picker_until) return;
+		const float r = 0.075f, t = 0.011f, k = r * 0.32f;
+		float lx = 0.11f, rx = 0.89f, cy = 0.5f;
+		round_button(lx, cy, r, touch::point_touched(2));
+		bar(lx + hx(k * 0.5f), cy - k, lx - hx(k * 0.5f), cy, t, kWhite);
+		bar(lx - hx(k * 0.5f), cy, lx + hx(k * 0.5f), cy + k, t, kWhite);
+		round_button(rx, cy, r, touch::point_touched(8));
+		bar(rx - hx(k * 0.5f), cy - k, rx + hx(k * 0.5f), cy, t, kWhite);
+		bar(rx + hx(k * 0.5f), cy, rx - hx(k * 0.5f), cy + k, t, kWhite);
+		// close, bottom left
+		float qx = 0.11f, qy = 0.84f, q = 0.055f, x = q * 0.4f;
+		round_button(qx, qy, q, touch::point_touched(3));
+		bar(qx - hx(x), qy - x, qx + hx(x), qy + x, 0.007f, kWhite);
+		bar(qx - hx(x), qy + x, qx + hx(x), qy - x, 0.007f, kWhite);
+		// spawn: the one coloured thing on screen, inside the centre zone
+		float sw = hx(0.40f), sy1 = 0.555f, sy2 = 0.645f;
+		rect(0.5f - sw / 2, sy1, 0.5f + sw / 2, sy2, touch::point_touched(5) ? kPress : kOn);
+		text(ansi_to_unicode("SPAWN"), 0.5f, (sy1 + sy2) / 2 - 0.0175f, eAlignCenter, 0.042f, kWhite, kFontMenu);
+		// the vehicle's name, as the game shows it when you get in
+		text(picker_name.c_str(), 0.5f, 0.09f, eAlignCenter, 0.08f, kWhite, kFontPricedown);
+	}
+
 	void on_draw()
 	{
-		// arrow
-		uint32_t time = utils::get_tick_count();
-		hud_draw_time = time;
-		if (time < arrow_draw_until_time || arrow_frames > 0)
-		{
-			const int32_t arrow_frames_max = 40, arrow_freeze_frames_max = 20;
-
-			draw_arrow(arrow_frames < arrow_frames_max ? (float)arrow_frames / (float)arrow_frames_max : 1.0);
-
-			if (arrow_frames++ == arrow_frames_max + arrow_freeze_frames_max)
-				arrow_frames = 0;
-		}
-		// menu
-		if (menu_active_page != -1)
-			draw_menu();
+		draw_tab();
+		draw_picker();
+		if (menu_open) draw_menu();
 	}
 
 	bool init(void *game)

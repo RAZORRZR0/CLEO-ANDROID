@@ -18,7 +18,7 @@ namespace strutils
 		wide_string res;
 		while (*a)
 		{
-			res += static_cast<char>(*a);
+			res += uint8_t(*a);
 			a++;
 		}
 		return res;
@@ -29,7 +29,7 @@ namespace strutils
 		int i = 0;
 		while (a[i])
 		{
-			w[i] = a[i];
+			w[i] = uint8_t(a[i]);
 			i++;
 		}
 		w[i] = 0;

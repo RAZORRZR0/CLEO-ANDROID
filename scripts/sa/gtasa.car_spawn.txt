@@ -59,7 +59,6 @@ wait 0
 5@ = 400 // integer values 
 
 :CARSPWN_95
-01E5: text_1number_highpriority 'NUMBER' 5@ flag 2000 time 1 
 Model.Load(5@)
 038B: load_requested_models 
 
@@ -147,7 +146,7 @@ if or
 then
     jump @END_FALSE
 end 
-0DE0: 0@ = get_touch_point_state 3 mintime 250
+0DE0: 0@ = get_touch_point_state 3 mintime 0
 if
     0@ == 1 // touch point 3 is pressed
 then
@@ -308,20 +307,7 @@ while 0@ > 0
 end     
 return
 
-// updated text draw
+// CLEO draws the controls on the zones read above and the vehicle's name
 :update_text
-0342: set_text_draw_centered 1
-033F: set_text_draw_letter_size 4.0 4.0
-0340: set_text_draw_RGBA 255 0 0 255 
-033E: set_draw_text_position 40.000 220.00 GXT 'CSPWN_L'
-
-0342: set_text_draw_centered 1
-033F: set_text_draw_letter_size 4.0 4.0
-0340: set_text_draw_RGBA 255 0 0 255
-033E: set_draw_text_position 600.00 220.00 GXT 'CSPWN_R'
-
-0342: set_text_draw_centered 1
-033F: set_text_draw_letter_size 3.0 3.0
-0340: set_text_draw_RGBA 255 255 255 255 
-033E: set_draw_text_position 40.000 360.00 GXT 'CSPWN_S' 
+0DE6: draw_vehicle_picker 5@
 return

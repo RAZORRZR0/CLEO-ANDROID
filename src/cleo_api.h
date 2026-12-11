@@ -37,6 +37,15 @@ namespace cleo
 	bool Hook(const char *symbol, void *func, void *orig);	// a libGame function by its symbol, logged if it fails
 	void OnScriptEnd(Thread t);		// CLEO+ drops what belongs to a script that ends for good (its events)
 
+	uint32_t LabelHandle(ptr p);		// a place in script code as a 0DD0/0AC6 label
+	const std::string &StorageDir();	// this plugin's Mod Loader folder, with a trailing slash
+	uint16_t *GxtText(const char *key);	// .fxt and 0ADF text first, then the game's
+	void AddGxt(const char *key, const char *text);
+	void RemoveGxt(const char *key);
+	void RegisterClassic(void *game);	// CLEO 4's own opcodes (src/classic.cpp)
+	void ResetClassic();
+	void ForgetScriptCalls(Thread t);	// 0AB1 frames of a script that ends
+
 	void RegisterPlus();	// CLEO+'s opcodes (src/plus)
 	void ResetPlus();		// drops what scripts made (lists), when they are loaded again
 }

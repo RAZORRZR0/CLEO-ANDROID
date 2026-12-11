@@ -29,7 +29,7 @@ namespace cleo::plus
 namespace cleo
 {
 	void ResetPlus() { plus::ResetLists(); plus::ResetTimers(); plus::ResetEvents(); plus::ResetDrawing(); }
-	void OnScriptEnd(Thread t) { plus::ForgetScriptEvents(t); }
+	void OnScriptEnd(Thread t) { plus::ForgetScriptEvents(t); ForgetScriptCalls(t); }
 
 	void RegisterPlus()
 	{

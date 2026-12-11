@@ -2,6 +2,7 @@
 #include "core.h"
 #include "utils.h"
 #include "strutils.h"
+#include <unordered_map>
 
 using namespace strutils;
 
@@ -9,22 +10,23 @@ namespace text
 {
 	const char CSI_ENTRY[] = "CSI_%d";
 
-	std::map<uint32_t, uint16_t *> gxt_entries;
+	// keyed by name: a 32-bit hash collides among the hundreds of thousands of keys that .fxt files can bring
+	std::unordered_map<std::string, uint16_t *> gxt_entries;
 	
 	void init()
 	{
-		for (std::map<uint32_t, uint16_t *>::iterator i = gxt_entries.begin(); i != gxt_entries.end(); i++)
-			delete[] i->second;
+		for (auto &e : gxt_entries)
+			delete[] e.second;
 		gxt_entries.clear();
 		// startup string replacement shown in GTA3 and GTAVC
 		add_gxt_entry("SPLASH", VERSION_STR);
 		// script menu
 		add_gxt_entry("CLDSC", VERSION_STR "~n~" COPYRIGHT "~n~" WEBPAGE); // SA, LCS, VCS PSP
-		add_gxt_entry("CLMNU", "cleo menu");
+		add_gxt_entry("CLMNU", "Scripts");
 		add_gxt_entry("CLMNUD", "Touch screen up or down to select a script, center to start it");
-		add_gxt_entry("CLMNUN", "You have no scripts for menu; put .csi scripts in the CLEO folder of Mod Loader");
-		add_gxt_entry("CLMNU0", "No such script !");
-		add_gxt_entry("CLMNU1", "Script is already running !");
+		add_gxt_entry("CLMNUN", "No scripts yet. Put .csi files in Mod Loader's CLEO folder");
+		add_gxt_entry("CLMNU0", "Script not found");
+		add_gxt_entry("CLMNU1", "Script stopped");
 		add_gxt_entry("CLMNU2", "<CLEO MENU > Touch screen left or right to select script, center to start, any other screen part to dismiss");
 		add_gxt_entry("CLMNUL", "LEFT");
 		add_gxt_entry("CLMNUT", "UP");
@@ -42,9 +44,9 @@ namespace text
 	void add_gxt_entry(std::string name, std::string str)
 	{
 	    uint16_t *w = new uint16_t[str.length() + 1];
-	    uint32_t hash = str_hash(name);
 		wstr_from_ansi(w, str.c_str());
-		gxt_entries[hash] = w;
+		// the old text isn't freed: a message shown or in the brief may still point to it (0ADF replaces often)
+		gxt_entries[name] = w;
 	}
 
 	void set_gxt_invokable_script_name(uint32_t num, std::string str)
@@ -53,8 +55,7 @@ namespace text
 		{
 			char name[64];
 			sprintf(name, CSI_ENTRY, num);
-			uint32_t hash = str_hash(name);
-			if (gxt_entries.find(hash) != gxt_entries.end())
+			if (gxt_entries.find(name) != gxt_entries.end())
 			{
 				str = str_to_lower(str);
 				str = str_replace(str, "gta3", "");	
@@ -67,19 +68,20 @@ namespace text
 				str = str_replace(str, "_", " ");
 				uint16_t *w = new uint16_t[str.length() + 1];
 				wstr_from_ansi(w, str.c_str());
-				delete[] gxt_entries[hash];
-				gxt_entries[hash] = w;
+				delete[] gxt_entries[name];
+				gxt_entries[name] = w;
 			}
 		}
 	}
 
 	uint16_t *get_gxt_entry(std::string name)
 	{
-		uint32_t hash = str_hash(name);
-		if (gxt_entries.find(hash) != gxt_entries.end())
-			return gxt_entries[hash];
-		return NULL;
+		auto it = gxt_entries.find(name);
+		return it != gxt_entries.end() ? it->second : NULL;
 	}
+
+	// the text isn't freed: messages on screen and in the brief may still point to it
+	void remove_gxt_entry(std::string name) { gxt_entries.erase(name); }
 
 	void load_gxt_entries_from_text(LPSTR text, uint32_t size)
 	{
