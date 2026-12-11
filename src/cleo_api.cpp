@@ -8,7 +8,10 @@ namespace core { ptr to_ptr(uint32_t addr, bool correct_ib); }
 namespace cleo
 {
 	const uint32_t SCRIPT_IP = 0x20;
-	const uint32_t kHandleTag = 0x80000000, kHandleMask = 0x3FFFFFFF;	// 0DD0's labels are 0xC0000000 | offset
+	// A handle is 0x80000000 | slot << 14 | offset, so scripts can add offsets to it as to a PC pointer; a block larger
+	// than 16 KB takes consecutive slots. 0DD0's labels are 0xC0000000 | offset.
+	const uint32_t kHandleTag = 0x80000000, kHandleMask = 0x3FFFFFFF, kSlotShift = 14, kSlotSpan = 1u << kSlotShift,
+				   kSlots = 1u << 16;
 
 	int32_t *ScriptParams;
 	void (*CollectParameters)(Thread, int16_t);
@@ -17,7 +20,9 @@ namespace cleo
 	void (*ReadTextLabelFromScript)(Thread, char *, uint8_t);
 
 	Handler handlers[0x8000];
-	std::vector<const void *> pointers(1);		// handle 0 is null
+	struct Slot { const void *p; uint16_t count; uint8_t type; };	// count: slots of the block, in its first slot
+	std::vector<Slot> slots(1);				// slot 0 is null
+	std::vector<uint32_t> free_slots;
 	std::unordered_map<const void *, uint32_t> handles;
 
 	bool init(void *game)
@@ -120,38 +125,58 @@ namespace cleo
 		if (dst) strcpy(dst, s);
 	}
 
-	uint32_t ToHandle(const void *p)
+	uint32_t ToHandle(const void *p, uint32_t size, uint8_t type)
 	{
 		if (!p) return 0;
 		auto it = handles.find(p);
 		if (it != handles.end()) return it->second;
-		if (pointers.size() > kHandleMask)
+		uint32_t n = size > kSlotSpan ? (size + kSlotSpan - 1) / kSlotSpan : 1, first = 0;
+		if (n == 1 && !free_slots.empty()) { first = free_slots.back(); free_slots.pop_back(); }
+		else
 		{
-			utils::log("CLEO: out of pointer handles");
-			return 0;
+			if (slots.size() + n > kSlots)
+			{
+				utils::log("CLEO: out of pointer handles");
+				return 0;
+			}
+			first = uint32_t(slots.size());
+			slots.resize(slots.size() + n);
 		}
-		uint32_t h = kHandleTag | uint32_t(pointers.size());
-		pointers.push_back(p);
+		for (uint32_t i = 0; i < n; i++)
+			slots[first + i] = { cast<const uint8_t *>(p) + i * kSlotSpan, uint16_t(i ? 0 : n), type };
+		uint32_t h = kHandleTag | first << kSlotShift;
 		handles[p] = h;
 		return h;
+	}
+
+	uint32_t HandleSlot(uint32_t handle)
+	{
+		if ((handle & ~kHandleMask) != kHandleTag) return 0;
+		uint32_t i = (handle & kHandleMask) >> kSlotShift;
+		return i < slots.size() ? i : 0;
 	}
 
 	void *FromHandle(uint32_t handle)
 	{
 		if ((handle & ~kHandleMask) == kHandleTag)
 		{
-			uint32_t i = handle & kHandleMask;
-			return i < pointers.size() ? const_cast<void *>(pointers[i]) : NULL;
+			uint32_t i = HandleSlot(handle);
+			return i && slots[i].p ? const_cast<uint8_t *>(cast<const uint8_t *>(slots[i].p) + (handle & (kSlotSpan - 1))) : NULL;
 		}
 		return core::to_ptr(handle, false);
 	}
 
+	uint8_t HandleType(uint32_t handle) { return slots[HandleSlot(handle)].type; }
+
 	void ForgetHandle(uint32_t handle)
 	{
-		if ((handle & ~kHandleMask) != kHandleTag) return;
-		uint32_t i = handle & kHandleMask;
-		if (i >= pointers.size() || !pointers[i]) return;
-		handles.erase(pointers[i]);
-		pointers[i] = NULL;
+		uint32_t i = HandleSlot(handle);
+		if (!i || !slots[i].p || !slots[i].count) return;
+		handles.erase(slots[i].p);
+		for (uint32_t j = 0, n = slots[i].count; j < n; j++)
+		{
+			slots[i + j] = { NULL, 0, 0 };
+			free_slots.push_back(i + j);
+		}
 	}
 }

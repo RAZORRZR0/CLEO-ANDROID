@@ -4,6 +4,11 @@
 #include "strutils.h"
 #include "shadowhook.h"
 #include "xdl.h"
+#include "ini.h"
+#include "keyboard.h"
+#include "cleo_api.h"
+#include <dirent.h>
+#include <memory>
 #include <algorithm>
 #include <cmath>
 
@@ -177,21 +182,147 @@ namespace ui
 	std::vector<int32_t> menu_item_ids;	// the menu script's id for each row of the main menu, -1 otherwise
 	bool (*menu_item_on)(int32_t id);	// is that script running
 	bool menu_open;
+	uint32_t menu_drawn_at;				// the menu takes touches only while it shows: not under the game's pause menu
 	int32_t menu_scroll;				// first row shown
 	int32_t menu_selected_item = -1;	// what the script reads: a row, or -2 to close
 	uint32_t menu_selected_item_time;
+
+	// Settings: the main menu's last row opens the ini files in this folder, then one file's keys, edited in place
+	// (Mod Loader's editor's conventions: a tap toggles 0/1, cycles {a|b} options; numbers and text use the keyboard)
+	enum { PAGE_MENU, PAGE_FILES, PAGE_KEYS } page;
+	std::vector<std::string> ini_paths;		// relative to this folder, without ".ini"
+	std::shared_ptr<ini::File> ini_file;	// the file PAGE_KEYS shows
+	std::string ini_name;
+	struct key_row { bool header; std::string section; size_t key; };	// a section's name, or one of its keys
+	std::vector<key_row> key_rows;
+
+	void find_inis(const std::string &dir, const std::string &rel)
+	{
+		DIR *d = opendir(dir.c_str());
+		if (!d) return;
+		while (dirent *e = readdir(d))
+		{
+			std::string n = e->d_name;
+			if (n == "." || n == "..") continue;
+			if (e->d_type == DT_DIR) find_inis(dir + n + "/", rel + n + "/");
+			else if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".ini")) ini_paths.push_back(rel + n.substr(0, n.size() - 4));
+		}
+		closedir(d);
+		std::sort(ini_paths.begin(), ini_paths.end());
+	}
+
+	void open_ini(const std::string &name)
+	{
+		ini_name = name;
+		ini_file = ini::load(cleo::StorageDir() + name + ".ini");
+		key_rows.clear();
+		if (!ini_file) return;
+		std::string section = "\x01";
+		for (size_t i = 0; i < ini_file->keys.size(); i++)
+		{
+			const ini::Key &k = ini_file->keys[i];
+			if (strcasecmp(k.section.c_str(), section.c_str()))
+			{
+				section = k.section;
+				if (!section.empty()) key_rows.push_back({ true, section, 0 });
+			}
+			key_rows.push_back({ false, section, i });
+		}
+	}
+
+	// "SUBTITLE_MODE" -> "Subtitle mode", "TEXT_3D_SIZE" -> "Text 3D size", "useHDR" -> "Use HDR": sentence case; a word
+	// with a digit, or one in capitals inside a mixed-case key, is kept in capitals
+	std::string key_label(const std::string &key)
+	{
+		bool mixed = std::any_of(key.begin(), key.end(), ::islower);
+		std::string words = ini::words(key), out;
+		size_t i = 0;
+		while (i < words.size())
+		{
+			size_t e = words.find(' ', i);
+			if (e == std::string::npos) e = words.size();
+			std::string w = words.substr(i, e - i);
+			bool keep = std::any_of(w.begin(), w.end(), ::isdigit) || (mixed && w.size() > 1 && std::none_of(w.begin(), w.end(), ::islower));
+			if (!keep) for (char &c : w) c = char(tolower((unsigned char)c));
+			if (out.empty() && !w.empty()) w[0] = char(toupper((unsigned char)w[0]));
+			out += (out.empty() ? "" : " ") + w;
+			i = e + 1;
+		}
+		return out;
+	}
+
+	std::string ini_value(const key_row &row) { return ini_file->value(ini_file->keys[row.key]); }
+
+	// a value the keyboard gave: a number inside the comment's range, or what was typed
+	std::string checked(const ini::Key &k, const std::string &typed)
+	{
+		std::string v = ini::trim(typed);
+		if (!k.range) return v;
+		char *end;
+		double d = strtod(v.c_str(), &end);
+		if (v.empty() || *end) return "";
+		d = std::max(k.lo, std::min(k.hi, d));
+		char b[32];
+		if (k.real) snprintf(b, sizeof(b), "%g", d);
+		else snprintf(b, sizeof(b), "%lld", (long long)llround(d));
+		return b;
+	}
+
+	void save_value(const std::string &name, const std::string &section, const std::string &key, const std::string &v)
+	{
+		auto f = ini::load(cleo::StorageDir() + name + ".ini");
+		if (!f) return;
+		f->set(section, key, v);
+		if (!f->save()) utils::log("settings: can't save '%s.ini'", name.c_str());
+		if (page == PAGE_KEYS && ini_name == name) open_ini(name);	// the rows show the file as saved
+	}
+
+	void edit_key(const key_row &row)
+	{
+		const ini::Key &k = ini_file->keys[row.key];
+		std::string v = ini_file->value(k), next = ini::next_value(k, v);
+		if (!next.empty()) { save_value(ini_name, k.section, k.key, next); return; }
+		bool numeric = !v.empty() && strspn(v.c_str(), "-+.0123456789") == v.size();
+		int kind = k.range ? (k.real ? 2 : 1) : k.number || numeric ? (v.find('.') != std::string::npos ? 2 : 1) : 0;
+		std::string title = key_label(k.key);
+		if (k.range)
+		{
+			char b[64];
+			snprintf(b, sizeof(b), " (%g to %g)", k.lo, k.hi);
+			title += b;
+		}
+		std::string name = ini_name, section = k.section, key = k.key;
+		ini::Key copy = k;
+		keyboard::prompt(title, v, kind, [name, section, key, copy](const std::string &typed) {
+			std::string value = checked(copy, typed);
+			if (!value.empty() || !copy.range) save_value(name, section, key, value);
+		});
+	}
 
 	// layout, in screen heights from the panel's top and left
 	const float kPanelW = 1.10f, kPanelTop = 0.07f, kPanelBottom = 0.93f, kHeaderH = 0.15f, kRowMinH = 0.105f, kPad = 0.04f,
 				kFooterH = 0.065f;
 	float panel_x1() { return 0.5f - hx(kPanelW) / 2; }
 	float panel_x2() { return 0.5f + hx(kPanelW) / 2; }
-	bool has_footer() { return !menu_item_ids.empty(); }
+	bool settings_row() { return page == PAGE_MENU && !menu_item_ids.empty(); }	// the main menu's "Settings"
+	int32_t item_count()
+	{
+		if (page == PAGE_FILES) return int32_t(ini_paths.size());
+		if (page == PAGE_KEYS) return int32_t(key_rows.size());
+		return int32_t(menu_items.size()) + settings_row();
+	}
+	const char *footer_text()
+	{
+		if (page == PAGE_FILES) return ini_paths.empty() ? "No ini files in the CLEO folder" : "Ini files in the CLEO folder";
+		if (page == PAGE_KEYS) return "Changes apply when the script starts";
+		return menu_item_ids.empty() ? "" : "Tap to start, tap again to stop";
+	}
+	bool has_footer() { return footer_text()[0] != 0; }
 	float list_top() { return kPanelTop + kHeaderH; }
 	float list_bottom() { return kPanelBottom - (has_footer() ? kFooterH : 0.01f); }
 	int32_t rows_visible() { return std::max(1, int32_t((list_bottom() - list_top()) / kRowMinH)); }
 	float row_h() { return (list_bottom() - list_top()) / rows_visible(); }	// whole rows fill the list: no dead band
-	int32_t max_scroll() { return std::max(0, int32_t(menu_items.size()) - rows_visible()); }
+	int32_t max_scroll() { return std::max(0, item_count() - rows_visible()); }
 	float close_cx() { return panel_x2() - hx(kHeaderH / 2); }
 	float close_cy() { return kPanelTop + kHeaderH / 2; }
 	const float kCloseR = 0.042f;
@@ -210,6 +341,7 @@ namespace ui
 		for (int32_t id : ids) any |= id >= 0;
 		if (!any) menu_item_ids.clear();
 		menu_open = true;
+		page = PAGE_MENU;
 		menu_scroll = 0;
 		menu_selected_item = -1;
 		menu_selected_item_time = 0;
@@ -230,6 +362,8 @@ namespace ui
 	void delete_menu()
 	{
 		menu_open = false;
+		page = PAGE_MENU;
+		ini_file.reset();
 		menu_selected_item = -1;
 		menu_selected_item_time = 0;
 		finger = {};
@@ -237,7 +371,7 @@ namespace ui
 
 	// scripts save and restore the scroll position with these
 	void set_menu_active_item_index(int32_t index) { menu_scroll = std::max(0, std::min(index, max_scroll())); }
-	int32_t get_menu_active_item_index() { return menu_open ? menu_scroll : -1; }
+	int32_t get_menu_active_item_index() { return menu_open ? (page == PAGE_MENU ? menu_scroll : 0) : -1; }
 	bool menu_active() { return menu_open; }
 
 	void pick(int32_t item)
@@ -250,7 +384,7 @@ namespace ui
 	{
 		if (x < panel_x1() || x > panel_x2() || y < list_top() || y >= list_top() + rows_visible() * row_h()) return -1;
 		int32_t r = menu_scroll + int32_t((y - list_top()) / row_h());
-		return r < int32_t(menu_items.size()) ? r : -1;
+		return r < item_count() ? r : -1;
 	}
 
 	bool on_close(float x, float y)
@@ -259,11 +393,35 @@ namespace ui
 		return dx * dx + dy * dy < (kCloseR * 1.6f) * (kCloseR * 1.6f);	// a generous target
 	}
 
+	// the ring: closes the menu, or goes back a page in the settings
+	void back()
+	{
+		if (page == PAGE_KEYS) { page = PAGE_FILES; menu_scroll = 0; ini_file.reset(); }
+		else if (page == PAGE_FILES) { page = PAGE_MENU; menu_scroll = 0; }
+		else pick(-2);
+	}
+
+	void tap_row(int32_t row)
+	{
+		if (page == PAGE_FILES) { open_ini(ini_paths[row]); page = PAGE_KEYS; menu_scroll = 0; return; }
+		if (page == PAGE_KEYS) { if (!key_rows[row].header && ini_file) edit_key(key_rows[row]); return; }
+		if (settings_row() && row == int32_t(menu_items.size()))
+		{
+			ini_paths.clear();
+			find_inis(cleo::StorageDir(), "");
+			page = PAGE_FILES;
+			menu_scroll = 0;
+			return;
+		}
+		pick(row);
+	}
+
 	// every touch goes here first; true when the menu or the tab took it (then the game doesn't get it)
 	bool handle_touch(e_touch type, uint32_t num, float x, float y)
 	{
-		if (!menu_open)
+		if (!menu_open || utils::get_tick_count() - menu_drawn_at > 250)
 		{
+			if (menu_open) { finger.down = false; return false; }
 			if (type == TOUCH_DOWN && utils::get_tick_count() < tab_until)
 			{
 				float w = hx(kTabW) / 2 + hx(0.03f);
@@ -291,9 +449,9 @@ namespace ui
 		{
 			if (!finger.dragging)
 			{
-				if (finger.on_close && on_close(x, y)) pick(-2);
-				else if (finger.outside && (x < panel_x1() || x > panel_x2() || y < kPanelTop || y > kPanelBottom)) pick(-2);
-				else if (finger.row >= 0 && row_at(x, y) == finger.row) pick(finger.row);
+				if (finger.on_close && on_close(x, y)) back();
+				else if (finger.outside && (x < panel_x1() || x > panel_x2() || y < kPanelTop || y > kPanelBottom)) { page = PAGE_MENU; pick(-2); }
+				else if (finger.row >= 0 && row_at(x, y) == finger.row) tap_row(finger.row);
 			}
 			finger.down = false;
 		}
@@ -302,47 +460,82 @@ namespace ui
 
 	void draw_menu()
 	{
+		menu_drawn_at = utils::get_tick_count();
 		float x1 = panel_x1(), x2 = panel_x2();
 		rect(0, 0, 1, 1, kDim);
 		rect(x1, kPanelTop, x2, kPanelBottom, kPanel);
 		outline(x1, kPanelTop, x2, kPanelBottom, 0.003f, kBorder);
 		// header: the title, the close button
-		text(ansi_to_unicode(menu_name.c_str()), x1 + hx(kPad), kPanelTop + 0.035f, eAlignLeft, 0.075f, kWhite, kFontPricedown);
+		const char *title = page == PAGE_FILES ? "Settings" : page == PAGE_KEYS ? ini_name.c_str() : menu_name.c_str();
+		text(ansi_to_unicode(title), x1 + hx(kPad), kPanelTop + 0.035f, eAlignLeft, 0.075f, kWhite, kFontPricedown);
 		bool close_down = finger.down && finger.on_close && !finger.dragging;
 		uint8_t ring[4] = { 255, 255, 255, 230 }, fill[4] = { 0, 0, 0, uint8_t(close_down ? 120 : 200) };
 		disc(close_cx(), close_cy(), kCloseR, ring);
 		disc(close_cx(), close_cy(), kCloseR - 0.005f, close_down ? kPress : fill);
 		float k = kCloseR * 0.42f;
-		bar(close_cx() - hx(k), close_cy() - k, close_cx() + hx(k), close_cy() + k, 0.007f, kWhite);
-		bar(close_cx() - hx(k), close_cy() + k, close_cx() + hx(k), close_cy() - k, 0.007f, kWhite);
+		if (page == PAGE_MENU)
+		{	// a cross: close
+			bar(close_cx() - hx(k), close_cy() - k, close_cx() + hx(k), close_cy() + k, 0.007f, kWhite);
+			bar(close_cx() - hx(k), close_cy() + k, close_cx() + hx(k), close_cy() - k, 0.007f, kWhite);
+		}
+		else
+		{	// a chevron: back
+			float cx = close_cx() - hx(k * 0.25f);
+			bar(cx + hx(k * 0.6f), close_cy() - k, cx - hx(k * 0.5f), close_cy(), 0.007f, kWhite);
+			bar(cx - hx(k * 0.5f), close_cy(), cx + hx(k * 0.6f), close_cy() + k, 0.007f, kWhite);
+		}
 		rect(x1 + hx(kPad), list_top() - 0.003f, x2 - hx(kPad), list_top(), kBorder);
 		// rows
-		int32_t n = std::min(rows_visible(), int32_t(menu_items.size()) - menu_scroll);
+		int32_t n = std::min(rows_visible(), item_count() - menu_scroll);
+		float right = x2 - hx(kPad) - hx(0.02f);
+		auto pill = [&](float y) {	// ON: the one colour in the menu
+			float pw = hx(0.12f), py1 = y + row_h() / 2 - 0.026f, py2 = y + row_h() / 2 + 0.026f;
+			rect(right - pw, py1, right, py2, kOn);
+			text(ansi_to_unicode("ON"), right - pw / 2, py1 + 0.026f - 0.0142f, eAlignCenter, 0.034f, kWhite, kFontMenu);
+		};
 		for (int32_t i = 0; i < n; i++)
 		{
 			int32_t item = menu_scroll + i;
-			float y = list_top() + i * row_h();
-			if (finger.down && !finger.dragging && finger.row == item)
+			float y = list_top() + i * row_h(), ty = y + row_h() / 2 - 0.0175f;
+			bool header = page == PAGE_KEYS && key_rows[item].header;
+			if (finger.down && !finger.dragging && finger.row == item && !header)
 				rect(x1 + 0.003f, y, x2 - 0.003f, y + row_h(), kPress);
 			if (i) rect(x1 + hx(kPad), y, x2 - hx(kPad), y + 0.0015f, kLine);
-			text(menu_items[item].c_str(), x1 + hx(kPad), y + row_h() / 2 - 0.0175f, eAlignLeft, 0.042f, kWhite, kFontMenu);
-			if (item < int32_t(menu_item_ids.size()) && menu_item_ids[item] >= 0 && menu_item_on && menu_item_on(menu_item_ids[item]))
-			{	// a pill: this script is running, a tap stops it
-				float pw = hx(0.12f), px2 = x2 - hx(kPad) - hx(0.02f), py1 = y + row_h() / 2 - 0.026f, py2 = y + row_h() / 2 + 0.026f;
-				rect(px2 - pw, py1, px2, py2, kOn);
-				text(ansi_to_unicode("ON"), px2 - pw / 2, py1 + 0.026f - 0.0142f, eAlignCenter, 0.034f, kWhite, kFontMenu);
+			if (page == PAGE_FILES)
+				text(ansi_to_unicode(ini_paths[item].c_str()), x1 + hx(kPad), ty, eAlignLeft, 0.042f, kWhite, kFontMenu);
+			else if (header)	// a section: quieter, set apart from its keys by the line above
+				text(ansi_to_unicode(key_rows[item].section.c_str()), x1 + hx(kPad), y + row_h() - 0.045f, eAlignLeft, 0.03f, kSoft, kFontMenu);
+			else if (page == PAGE_KEYS)
+			{
+				const ini::Key &k = ini_file->keys[key_rows[item].key];
+				std::string label = ini::label(k, ini_value(key_rows[item]));
+				text(ansi_to_unicode(key_label(k.key).c_str()), x1 + hx(kPad), ty, eAlignLeft, 0.042f, kWhite, kFontMenu);
+				if (label == "On") pill(y);
+				else
+				{
+					if (label.size() > 24) label = label.substr(0, 23) + "...";
+					text(ansi_to_unicode(label.empty() ? "-" : label.c_str()), right, ty, eAlignRight, 0.042f, kSoft, kFontMenu);
+				}
+			}
+			else if (item == int32_t(menu_items.size()))	// the main menu's last row
+				text(ansi_to_unicode("Settings"), x1 + hx(kPad), ty, eAlignLeft, 0.042f, kWhite, kFontMenu);
+			else
+			{
+				text(menu_items[item].c_str(), x1 + hx(kPad), ty, eAlignLeft, 0.042f, kWhite, kFontMenu);
+				if (item < int32_t(menu_item_ids.size()) && menu_item_ids[item] >= 0 && menu_item_on && menu_item_on(menu_item_ids[item]))
+					pill(y);	// this script is running, a tap stops it
 			}
 		}
 		// a scroll bar when the list is longer than the panel
 		if (max_scroll() > 0)
 		{
 			float top = list_top() + 0.01f, h = rows_visible() * row_h() - 0.02f, bx = x2 - hx(0.018f);
-			float th = std::max(0.05f, h * rows_visible() / menu_items.size()), ty = top + (h - th) * menu_scroll / max_scroll();
+			float th = std::max(0.05f, h * rows_visible() / item_count()), ty = top + (h - th) * menu_scroll / max_scroll();
 			rect(bx, top, bx + hx(0.006f), top + h, kLine);
 			rect(bx, ty, bx + hx(0.006f), ty + th, kSoft);
 		}
 		if (has_footer())
-			text(ansi_to_unicode("Tap to start, tap again to stop"), 0.5f, kPanelBottom - kFooterH + 0.018f, eAlignCenter,
+			text(ansi_to_unicode(footer_text()), 0.5f, kPanelBottom - kFooterH + 0.018f, eAlignCenter,
 				 0.03f, kSoft, kFontMenu);
 	}
 
@@ -389,10 +582,35 @@ namespace ui
 		text(picker_name.c_str(), 0.5f, 0.09f, eAlignCenter, 0.08f, kWhite, kFontPricedown);
 	}
 
+	// Script debug output (0662-0664, 2100-2102): the last lines at the top left, each for a few seconds
+	struct log_line { wide_string text; uint32_t until; };
+	std::vector<log_line> log_lines;
+
+	void screen_log(const std::string &line)
+	{
+		if (log_lines.size() == 6) log_lines.erase(log_lines.begin());
+		log_lines.push_back({ ansi_to_unicode(line.substr(0, 90).c_str()), utils::get_tick_count() + 6000 });
+	}
+
+	void draw_log()
+	{
+		uint32_t now = utils::get_tick_count();
+		log_lines.erase(std::remove_if(log_lines.begin(), log_lines.end(), [now](const log_line &l) { return now >= l.until; }), log_lines.end());
+		float y = 0.16f;
+		for (const log_line &l : log_lines)
+		{
+			text(l.text.c_str(), hx(0.03f), y, eAlignLeft, 0.03f, kWhite, 1);
+			y += 0.04f;
+		}
+	}
+
 	void on_draw()
 	{
 		draw_tab();
 		draw_picker();
+		draw_log();
+		keyboard::run_results();
+		cleo::AudioFrame();
 		if (menu_open) draw_menu();
 	}
 
@@ -404,6 +622,7 @@ namespace ui
 		CFont__PrintString = cast<decltype(CFont__PrintString)>(xdl_sym(game, "_ZN5CFont11PrintStringEffPs", NULL));
 		OS_ScreenGetWidth = cast<decltype(OS_ScreenGetWidth)>(xdl_sym(game, "_Z17OS_ScreenGetWidthv", NULL));
 		OS_ScreenGetHeight = cast<decltype(OS_ScreenGetHeight)>(xdl_sym(game, "_Z18OS_ScreenGetHeightv", NULL));
+		if (!keyboard::init(game)) utils::log("menu: no keyboard; settings can be toggled, not typed");
 		if (!CSprite2d__Draw2DPolygon || !CFont__Details || !CFont__SetFontStyle || !CFont__PrintString || !OS_ScreenGetWidth || !OS_ScreenGetHeight)
 			return false;
 		return shadowhook_hook_sym_name("libGame.so", "_ZN4CHud4DrawEv", cast<void *>(CHud__Draw), cast<void **>(&CHud__Draw_)) != NULL;

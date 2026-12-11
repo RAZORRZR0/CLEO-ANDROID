@@ -11,7 +11,7 @@ namespace cleo::plus
 	{
 		int32_t size = GetInt(t);
 		void *p = size > 0 ? calloc(1, size_t(size)) : NULL;
-		SetInt(t, int32_t(ToHandle(p)));
+		SetInt(t, int32_t(ToHandle(p, uint32_t(size > 0 ? size : 0))));
 		return OR_CONTINUE;
 	}
 

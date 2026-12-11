@@ -1,16 +1,18 @@
 // CLEO for GTA San Andreas 2.11 (arm64), loaded by Mod Loader as a native plugin.
-// Scripts (.csa start with the game, .csi start from the menu) and .fxt text go in this plugin's Mod Loader folder.
+// Scripts (.csa start with the game, .csi start from the menu, .cs are PC scripts that start with the game) and .fxt text go in this plugin's Mod Loader folder.
 #include "core.h"
 #include "core_menu.h"
 #include "utils.h"
 #include "strutils.h"
 #include "text.h"
+#include "pc.h"
 #include "touch.h"
 #include "ui.h"
 #include "cleo_api.h"
 #include "shadowhook.h"
 #include "xdl.h"
 #include <algorithm>
+#include <map>
 #include <link.h>
 #include <elf.h>
 
@@ -37,6 +39,7 @@ namespace core
 	struct t_script
 	{
 		std::string name;
+		std::string path;	// the file it came from
 		int32_t invokable_id;
 		ptr handle;		// CRunningScript, from CTheScripts::StartNewScript
 		ptr code;		// in script_code_buf
@@ -44,11 +47,17 @@ namespace core
 		bool wait_passed;
 		bool clone;		// CLEO+'s STREAM_CUSTOM_SCRIPT_FROM_LABEL's: ends for good, unlike a file's
 		uint32_t context[32];
+		bool pc = false;				// a PC script (.cs), fixed for 2.11 as it runs (pc.cpp)
+		std::vector<bool> fixed;		// by code offset: the commands pc::fix_command has seen
 
 		t_script() : handle(NULL), code(NULL), code_size(0), wait_passed(false), clone(false) { memset(context, 0, sizeof(context)); }
 	};
 
 	std::vector<t_script *> scripts;
+	t_script *running_script;	// the custom script whose command runs now
+	bool running_pc() { return running_script && running_script->pc; }
+	// code of streamed scripts (0A92, 0A94) that ended, by file, for the next start of the same file
+	std::map<std::string, std::vector<std::pair<ptr, uint32_t>>> free_code;
 
 	// Scripts run from here; a script's base IP inside it marks it as ours
 	const uint32_t kScriptBufSize = 4 * 1024 * 1024;
@@ -106,14 +115,15 @@ namespace core
 		__builtin___clear_cache(cast<char *>(addr), cast<char *>(addr + size));
 	}
 
-	void preload_script(std::string fname, const uint8_t *code, uint32_t code_size, bool is_invokable, uint32_t invokable_id)
+	t_script *preload_script(std::string fname, const uint8_t *code, uint32_t code_size, bool is_invokable, uint32_t invokable_id)
 	{
 		if (code_size > kScriptBufSize - script_code_buf_offset)
 		{
 			utils::log("no room for script '%s' (%u bytes)", fname.c_str(), code_size);
-			return;
+			return NULL;
 		}
 		t_script *script = new t_script();
+		script->path = storage_dir + fname;
 		script->code = &script_code_buf[script_code_buf_offset];
 		script_code_buf_offset += (code_size + 3) & ~3u;
 		memcpy(script->code, code, code_size);
@@ -123,6 +133,7 @@ namespace core
 		scripts.push_back(script);
 		if (is_invokable)
 			text::set_gxt_invokable_script_name(invokable_id, fname);
+		return script;
 	}
 
 	void preload_scripts()
@@ -133,6 +144,7 @@ namespace core
 		for (t_script *s : scripts)
 			delete s;
 		scripts.clear();
+		free_code.clear();
 		text::init();
 		ui::delete_menu();
 		cleo::ResetPlus();
@@ -142,8 +154,8 @@ namespace core
 		for (const std::string &fname : files)
 		{
 			std::string ext = strutils::get_ext(fname);
-			bool is_invokable = ext == "csi";
-			if (ext == "csa" || is_invokable)
+			bool is_invokable = ext == "csi", is_pc = ext == "cs";
+			if (ext == "csa" || is_invokable || is_pc)
 			{
 				uint32_t code_size = 0;
 				uint8_t *code = utils::load_binary_file(storage_dir + fname, code_size);
@@ -153,7 +165,8 @@ namespace core
 					free(code);
 					continue;
 				}
-				preload_script(fname, code, code_size, is_invokable, invokable_count);
+				if (t_script *s = preload_script(fname, code, code_size, is_invokable, invokable_count))
+					s->pc = is_pc;
 				if (is_invokable)
 					invokable_count++;
 				free(code);
@@ -195,6 +208,7 @@ namespace core
 		script->invokable_id = -1;
 		script->clone = true;
 		script->wait_passed = true;
+		script->pc = running_script && running_script->pc;	// started by a PC script: one too
 		script->handle = start_script(script);
 		if (!script->handle)
 		{
@@ -210,6 +224,75 @@ namespace core
 	void (*CRunningScript__AddScriptToList)(ptr thiz, ptr *list);
 	void (*CRunningScript__ShutdownThisScript)(ptr thiz);
 	ptr *CTheScripts__pIdleScripts;
+
+	// 0A92, 0A94: a script file started by a script; it ends for good, and its code is kept for the next start
+	ptr stream_script(const std::string &path)
+	{
+		uint32_t size = 0;
+		uint8_t *code = utils::load_binary_file(path, size);
+		if (!code || !size)
+		{
+			free(code);
+			return NULL;
+		}
+		ptr place = NULL;
+		auto &spare = free_code[path];
+		for (size_t i = 0; i < spare.size(); i++)
+			if (spare[i].second >= size) { place = spare[i].first; spare.erase(spare.begin() + i); break; }
+		if (!place && size > kScriptBufSize - script_code_buf_offset)
+		{
+			utils::log("no room for script '%s' (%u bytes)", path.c_str(), size);
+			free(code);
+			return NULL;
+		}
+		if (!place)
+		{
+			place = &script_code_buf[script_code_buf_offset];
+			script_code_buf_offset += (size + 3) & ~3u;
+		}
+		memcpy(place, code, size);
+		free(code);
+		t_script *script = new t_script();
+		script->code = place;
+		script->code_size = size;
+		script->path = path;
+		script->name = path.substr(path.find_last_of('/') + 1);
+		script->invokable_id = -1;
+		script->clone = true;
+		script->wait_passed = true;
+		script->pc = running_script && running_script->pc;	// started by a PC script: one too
+		script->handle = start_script(script);
+		if (!script->handle)
+		{
+			free_code[path].push_back({ place, size });
+			delete script;
+			return NULL;
+		}
+		scripts.push_back(script);
+		utils::log("started script '%s'", path.c_str());
+		return script->handle;
+	}
+
+	// Ends a script of ours as 004E does: a file's stays for the menu or a restart, a copy's goes
+	void end_script(t_script *script)
+	{
+		ptr handle = script->handle;
+		cleo::OnScriptEnd(handle);
+		if (!script->clone)
+		{
+			field<uint32_t>(handle, SCRIPT_WAKE_TIME) = 0xFFFFFFFF;
+			return;
+		}
+		utils::log("terminating script '%s'", script->name.c_str());
+		bool shared = false;	// STREAM_CUSTOM_SCRIPT_FROM_LABEL's copies share their parent's code
+		for (t_script *s : scripts) if (s != script && s->code == script->code) shared = true;
+		if (!shared && !script->path.empty()) free_code[script->path].push_back({ script->code, script->code_size });
+		scripts.erase(std::find(scripts.begin(), scripts.end(), script));
+		delete script;
+		CRunningScript__RemoveScriptFromList(handle, CTheScripts__pActiveScripts);
+		CRunningScript__AddScriptToList(handle, CTheScripts__pIdleScripts);
+		CRunningScript__ShutdownThisScript(handle);
+	}
 
 	void launch_scripts()
 	{
@@ -360,6 +443,21 @@ namespace core
 			script->wait_passed = true;
 			return true;
 		}
+		running_script = script;
+		if (script->pc)
+		{
+			ptr ip = field<ptr>(handle, SCRIPT_IP);
+			size_t at = size_t(ip - script->code);
+			if (at < script->code_size)
+			{
+				if (script->fixed.empty()) script->fixed.resize(script->code_size);
+				if (!script->fixed[at])
+				{
+					script->fixed[at] = true;
+					pc::fix_command(ip, script->code + script->code_size);
+				}
+			}
+		}
 		const uint16_t OP_KEY = 0xE1, OP_NOT_KEY = 0x80E1, OP_ENDTHREAD = 0x4E, OP_ENDCUSTOMTHREAD = 0x05DC, OP_TERMINATE_CUSTOM = 0x0A93;
 		ptr &ip = field<ptr>(handle, SCRIPT_IP);
 		uint16_t op = *cast<uint16_t *>(ip);
@@ -371,31 +469,20 @@ namespace core
 			ip += 6;
 			return false;
 		}
-		// the script's handle stays ours, so a .csi can be started again
-		if ((op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD || op == OP_TERMINATE_CUSTOM) && script->clone)
-		{
-			// as 004E ends a game script: back to the idle list, its slot free again
-			utils::log("terminating a copy of script '%s'", script->name.c_str());
-			cleo::OnScriptEnd(handle);
-			scripts.erase(std::find(scripts.begin(), scripts.end(), script));
-			delete script;
-			CRunningScript__RemoveScriptFromList(handle, CTheScripts__pActiveScripts);
-			CRunningScript__AddScriptToList(handle, CTheScripts__pIdleScripts);
-			CRunningScript__ShutdownThisScript(handle);
-			return true;
-		}
 		if (op == OP_ENDTHREAD || op == OP_ENDCUSTOMTHREAD || op == OP_TERMINATE_CUSTOM)
 		{
-			utils::log("terminating script '%s'", script->name.c_str());
-			cleo::OnScriptEnd(handle);
-			field<uint32_t>(handle, SCRIPT_WAKE_TIME) = 0xFFFFFFFF;
+			end_script(script);
 			return true;
 		}
 		ip += 2;
 		if (cleo::Handler h = cleo::FindOpcode(op))
 		{
 			field<uint8_t>(handle, SCRIPT_NOT_FLAG) = op >> 15;
-			return h(handle) == cleo::OR_INTERRUPT;
+			cleo::OpcodeResult res = h(handle);
+			if (res != cleo::OR_NATIVE)
+				return res == cleo::OR_INTERRUPT;
+			ip -= 2;		// the handler read nothing: the game's own command runs
+			return CRunningScript__ProcessOneCommand_(handle);
 		}
 		if (custom_opcode(*script, op))
 			return false;
@@ -821,6 +908,9 @@ namespace core
 		{
 			cleo::RegisterClassic(game);
 			cleo::RegisterPlus();
+			cleo::RegisterCleo5(game);
+			cleo::RegisterPcCalls(game);
+			cleo::RegisterAudio(game);
 		}
 		else
 			utils::log("CLEO opcode interface: a game symbol is missing; CLEO+ opcodes off");
@@ -877,6 +967,20 @@ namespace core
 namespace cleo
 {
 	ptr StartScriptAt(Thread parent, int32_t label) { return core::start_script_at(parent, label); }
+	ptr StreamScript(const std::string &path) { return core::stream_script(path); }
+	bool IsCustom(Thread t) { return core::get_script_using_handle(t) != NULL; }
+	bool IsPcScript(Thread t) { core::t_script *s = core::get_script_using_handle(t); return s && s->pc; }
+	const std::string *ScriptPath(Thread t)
+	{
+		core::t_script *s = core::get_script_using_handle(t);
+		return s ? &s->path : NULL;
+	}
+	bool EndCustomScript(Thread t)
+	{
+		core::t_script *s = core::get_script_using_handle(t);
+		if (s) core::end_script(s);
+		return s != NULL;
+	}
 	uint32_t LabelHandle(ptr p) { return core::kLabelTag | uint32_t(p - core::script_code_buf); }
 	const std::string &StorageDir() { return core::storage_dir; }
 	uint16_t *GxtText(const char *key) { return core::GetGxtEntry(key, true); }

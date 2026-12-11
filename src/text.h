@@ -9,5 +9,5 @@ namespace text
 	void set_gxt_invokable_script_name(uint32_t num, std::string str);
 	uint16_t *get_gxt_entry(std::string name);
 	void remove_gxt_entry(std::string name);
-	void load_gxt_entries_from_text(LPSTR text, uint32_t size);
+	void load_gxt_entries_from_text(LPSTR text, uint32_t size, bool remove = false);	// remove: 2607 unloads a file's keys
 }

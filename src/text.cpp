@@ -83,7 +83,7 @@ namespace text
 	// the text isn't freed: messages on screen and in the brief may still point to it
 	void remove_gxt_entry(std::string name) { gxt_entries.erase(name); }
 
-	void load_gxt_entries_from_text(LPSTR text, uint32_t size)
+	void load_gxt_entries_from_text(LPSTR text, uint32_t size, bool remove)
 	{
 		// read all lines
 		std::string line;
@@ -112,7 +112,8 @@ namespace text
 							if (line.size() > e_name.size() + 1)
 							{
 								//utils::log("'%s' '%s'", e_name.c_str(), str);
-								add_gxt_entry(e_name, std::string(str));
+								if (remove) remove_gxt_entry(e_name);
+								else add_gxt_entry(e_name, std::string(str));
 							}
 						}
 					}

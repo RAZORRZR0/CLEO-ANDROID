@@ -20,6 +20,7 @@ namespace ui
 	int32_t get_menu_active_item_index();
 	bool menu_active();
 	void show_vehicle_picker(const uint16_t *name);	// for this frame; the car spawner calls it every frame
+	void screen_log(const std::string &line);		// a debug line from a script, shown for a few seconds
 
 	bool handle_touch(e_touch type, uint32_t num, float x, float y);	// true: the UI took it
 }

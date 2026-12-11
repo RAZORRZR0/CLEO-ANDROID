@@ -6,7 +6,7 @@
 
 namespace cleo
 {
-	enum OpcodeResult { OR_CONTINUE = 0, OR_INTERRUPT = 1 };
+	enum OpcodeResult { OR_CONTINUE = 0, OR_INTERRUPT = 1, OR_NATIVE = 2 };	// OR_NATIVE: read nothing, run the game's command
 	typedef ptr Thread;		// CRunningScript
 	typedef OpcodeResult (*Handler)(Thread);
 
@@ -28,12 +28,21 @@ namespace cleo
 	void WriteString(Thread t, const char *s);
 	void SetCondition(Thread t, bool value);
 
-	uint32_t ToHandle(const void *p);
+	// type marks what a handle points at (a ped, a vehicle...) for PC offset translation; size reserves room for offsets
+	uint32_t ToHandle(const void *p, uint32_t size = 0, uint8_t type = 0);
 	void *FromHandle(uint32_t handle);
+	uint8_t HandleType(uint32_t handle);
+	enum { TYPE_RAW = 0, TYPE_PED, TYPE_VEHICLE, TYPE_OBJECT };	// what 0A96-0A98's pointers point at
+	bool IsStringType(uint8_t type);	// a string literal or string variable parameter
 	void ForgetHandle(uint32_t handle);
 	template <typename T> T *GetPtr(Thread t) { return cast<T *>(FromHandle(uint32_t(GetInt(t)))); }
 
 	ptr StartScriptAt(Thread parent, int32_t label);	// a copy of parent's script from its label, or NULL
+	ptr StreamScript(const std::string &path);			// a script file started now (0A92), or NULL
+	bool IsCustom(Thread t);
+	bool IsPcScript(Thread t);	// a .cs, or started by one							// a script of ours, not the game's
+	const std::string *ScriptPath(Thread t);			// a script of ours: its file
+	bool EndCustomScript(Thread t);						// as if it ran 004E; false if it isn't ours
 	bool Hook(const char *symbol, void *func, void *orig);	// a libGame function by its symbol, logged if it fails
 	void OnScriptEnd(Thread t);		// CLEO+ drops what belongs to a script that ends for good (its events)
 
@@ -46,6 +55,12 @@ namespace cleo
 	void ResetClassic();
 	void ForgetScriptCalls(Thread t);	// 0AB1 frames of a script that ends
 
+	void RegisterCleo5(void *game);	// CLEO 5's opcodes (src/cleo5.cpp), after CLEO 4's and CLEO+'s, which some replace
+	void ResetClassic5();
+	void RegisterPcCalls(void *game);
+	void RegisterAudio(void *game);	// audio streams (src/audio.cpp); AudioFrame runs them every frame
+	void AudioFrame();
+	void ResetAudio();	// 0AA5-0AA8 on PC addresses (src/pcmem.cpp)
 	void RegisterPlus();	// CLEO+'s opcodes (src/plus)
 	void ResetPlus();		// drops what scripts made (lists), when they are loaded again
 }
