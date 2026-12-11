@@ -94,6 +94,91 @@ namespace core
 	int32_t *params(ptr handle, int16_t count) { CRunningScript__CollectParameters(handle, count); return ScriptParams; }
 
 	// A 32-bit script value as an address: libGame.so offset when correct_ib, a 0DD0 label, or a low absolute address
+	// PC scripts reach memory they allocate through a local array, indexed by (block - &0@) / 4: a distance between two
+	// pointers. These values keep that distance: libGame (its script locals) and blocks mapped above it, as an offset
+	// from libGame plus kNearBase, a range no PC address, CLEO handle or label uses
+	const uint32_t kNearBase = 0x10000000, kNearSpan = 0x70000000;
+	uint32_t near_value(const void *p)
+	{
+		uintptr_t d = uintptr_t(p) - image_base;
+		return p && d < kNearSpan ? kNearBase + uint32_t(d) : 0;
+	}
+	uint8_t *pool;
+	size_t pool_size;
+	// Only what near_value can have made: libGame (script locals) or the pool. Any other value in the range is a
+	// PC address or a number the script computed, and writing there crashed the game
+	ptr near_ptr(uint32_t v)
+	{
+		if (v - kNearBase >= kNearSpan) return NULL;
+		ptr p = cast<ptr>(image_base + (v - kNearBase));
+		return v - kNearBase < image_size || (pool && size_t(p - pool) < pool_size) ? p : NULL;
+	}
+	void *near_alloc(size_t size)	// zeroed pages in the first hole above libGame that fits; the space there is packed
+	{
+		std::vector<std::pair<uintptr_t, uintptr_t>> maps;
+		if (FILE *f = fopen("/proc/self/maps", "r"))
+		{
+			char line[512];
+			unsigned long a, b;
+			while (fgets(line, sizeof(line), f)) if (sscanf(line, "%lx-%lx", &a, &b) == 2) maps.push_back({ a, b });
+			fclose(f);
+		}
+		std::sort(maps.begin(), maps.end());
+		uintptr_t from = (image_base + image_size + 0xFFF) & ~uintptr_t(0xFFF), limit = image_base + kNearSpan;
+		int tries = 0, err = 0;
+		for (size_t i = 0; i < maps.size(); i++)
+		{
+			uintptr_t hole = std::max(from, maps[i].second), next = i + 1 < maps.size() ? maps[i + 1].first : limit;
+			if (hole >= limit) break;
+			if (next < hole + size || maps[i].second < from && next < from) continue;
+			const int kFixedNoReplace = 0x100000;	// MAP_FIXED_NOREPLACE: never over a mapping
+			void *p = mmap(cast<void *>(hole), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | kFixedNoReplace, -1, 0);
+			if (p == cast<void *>(hole)) return p;
+			if (!tries++) err = p == MAP_FAILED ? errno : -1;
+			if (p != MAP_FAILED) munmap(p, size);	// an old kernel took it as a hint and put it elsewhere
+		}
+		utils::log("CLEO: no room near libGame for a PC script's %zu bytes (%zu mappings, %d tries, first error %d)", size, maps.size(), tries, err);
+		return NULL;
+	}
+
+	// Once the game has loaded, the space near libGame is full; so a pool is taken at start and blocks come from it
+	std::map<size_t, size_t> pool_free, pool_used;	// offset -> size
+	void near_pool_init()
+	{
+		for (size_t size = 1 << 20; size >= 64 << 10 && !pool; size /= 2)
+			if ((pool = cast<uint8_t *>(near_alloc(size)))) pool_size = size;
+		if (pool) pool_free[0] = pool_size;
+		utils::log(pool ? "CLEO: %zu KB for PC scripts' memory" : "CLEO: no memory for PC scripts' 0AC8", pool_size >> 10);
+	}
+	void *near_block(size_t size)	// zeroed, first fit
+	{
+		size = (std::max<size_t>(size, 1) + 15) & ~size_t(15);
+		for (auto it = pool_free.begin(); it != pool_free.end(); ++it)
+		{
+			if (it->second < size) continue;
+			size_t at = it->first, left = it->second - size;
+			pool_free.erase(it);
+			if (left) pool_free[at + size] = left;
+			pool_used[at] = size;
+			memset(pool + at, 0, size);
+			return pool + at;
+		}
+		return NULL;
+	}
+	bool near_free(void *p)	// false when it isn't a pool block
+	{
+		auto u = pool_used.find(size_t(cast<uint8_t *>(p) - pool));
+		if (!pool || u == pool_used.end()) return false;
+		size_t at = u->first, size = u->second;
+		pool_used.erase(u);
+		auto next = pool_free.find(at + size);
+		if (next != pool_free.end()) { size += next->second; pool_free.erase(next); }
+		auto prev = pool_free.lower_bound(at);
+		if (prev != pool_free.begin() && (--prev)->first + prev->second == at) prev->second += size;
+		else pool_free[at] = size;
+		return true;
+	}
+
 	ptr to_ptr(uint32_t addr, bool correct_ib)
 	{
 		if (correct_ib) return cast<ptr>(image_base + addr);
@@ -101,6 +186,7 @@ namespace core
 		// 0DD1 gives offsets (a 64-bit address doesn't fit a script variable) and nothing is mapped this low on arm64:
 		// so scripts written for 32-bit CLEO, which add offsets to 0DD1's result and read with add_ib 0, still work
 		if (addr && addr < image_size) return cast<ptr>(image_base + addr);
+		if (ptr p = near_ptr(addr)) return p;
 		return cast<ptr>(uintptr_t(addr));
 	}
 

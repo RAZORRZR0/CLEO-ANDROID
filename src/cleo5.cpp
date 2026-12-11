@@ -9,6 +9,7 @@
 #include "ui.h"
 #include "ini.h"
 #include "plus/game.h"
+#include "plus/plus.h"
 #include <map>
 #include <array>
 #include <list>
@@ -528,7 +529,13 @@ namespace cleo
 
 	// ---- memory ----
 
-	OpcodeResult GET_VAR_POINTER(Thread t) { SetInt(t, int32_t(ToHandle(GetVarPointer(t), 4))); return OR_CONTINUE; }	// 0AC7
+	OpcodeResult GET_VAR_POINTER(Thread t)	// 0AC7: for a PC script, a value it can subtract from 0AC8's (core.cpp)
+	{
+		int32_t *p = GetVarPointer(t);
+		uint32_t near = IsPcScript(t) ? core::near_value(p) : 0;
+		SetInt(t, int32_t(near ? near : ToHandle(p, 4)));
+		return OR_CONTINUE;
+	}
 	OpcodeResult FREE_DYNAMIC_LIBRARY(Thread t) { GetInt(t); return OR_CONTINUE; }	// 0AA3: 0AA2 never loads one
 	float lastFloat;	// what a call (pcmem.cpp) returned in its float register, for 0AE9
 	OpcodeResult POP_FLOAT(Thread t) { SetFloat(t, lastFloat); return OR_CONTINUE; }	// 0AE9
@@ -1281,16 +1288,42 @@ namespace cleo
 	OpcodeResult GET_VEHICLE_POINTER(Thread t) { SetInt(t, int32_t(ToHandle(plus::Vehicle(t), 0x1000, TYPE_VEHICLE))); return OR_CONTINUE; }
 	OpcodeResult GET_OBJECT_POINTER(Thread t) { SetInt(t, int32_t(ToHandle(plus::Object(t), 0x1000, TYPE_OBJECT))); return OR_CONTINUE; }
 
-	// ---- keys: a phone has none, so the table holds what 2083/2084 press (and an on-screen key strip, later) ----
+	// ---- keys: a phone has none, so the table holds what 2083/2084 press, and the touch controls press the PC keys
+	// they stand for (PadKey) ----
 
 	uint8_t keyDown[256];
-	bool KeyDown(int32_t k) { return k > 0 && k < 256 && keyDown[k]; }
+	// The PC's default keys for the touch controls, read as the game reads them (the jetpack's CTaskSimpleJetPack::
+	// ProcessControlInput): W A S D for the movement stick, Left Shift for accelerate (the jetpack's up)
+	struct Pad
+	{
+		void *(*get)(int);
+		int16_t (*upDown)(void *), (*leftRight)(void *), (*accelerate)(void *);
+		bool found = plus::Sym(get, "_ZN4CPad6GetPadEi") && plus::Sym(upDown, "_ZN4CPad16GetPedWalkUpDownEv") &&
+			plus::Sym(leftRight, "_ZN4CPad19GetPedWalkLeftRightEv") && plus::Sym(accelerate, "_ZN4CPad13GetAccelerateEv");
+	};
+	bool PadKey(int32_t k)
+	{
+		const int16_t kDead = 32;	// of 128: a thumb resting on the stick isn't a key
+		static Pad pad;
+		void *p = pad.found ? pad.get(0) : NULL;
+		if (!p) return false;
+		switch (k)
+		{
+		case 'W': return pad.upDown(p) < -kDead;
+		case 'S': return pad.upDown(p) > kDead;
+		case 'A': return pad.leftRight(p) < -kDead;
+		case 'D': return pad.leftRight(p) > kDead;
+		case 0xA0: return pad.accelerate(p) > 0;	// Left Shift only: PC menus take Shift (either one) as Accept
+		default: return false;
+		}
+	}
+	bool KeyDown(int32_t k) { return k > 0 && k < 256 && (keyDown[k] || PadKey(k)); }
 	bool JustPressed(Thread t, int32_t k)
 	{
 		if (k <= 0 || k >= 256) return false;
 		auto &seen = St(t).keys;	// as the keys were when this script last looked
-		bool r = keyDown[k] && !seen[k];
-		seen[k] = keyDown[k];
+		bool down = KeyDown(k), r = down && !seen[k];
+		seen[k] = down;
 		return r;
 	}
 	OpcodeResult IS_KEY_PRESSED(Thread t) { SetCondition(t, KeyDown(GetInt(t))); return OR_CONTINUE; }			// 0AB0

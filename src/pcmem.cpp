@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace core { bool running_pc(); }
+namespace core { bool running_pc(); ptr near_ptr(uint32_t v); void near_pool_init(); }
 
 // uint64_t cleo_call(void *fn, const uint64_t x[8], const uint64_t d[8], float *s0): the call, with x0-x7 and d0-d7 set;
 // gives x0, and s0 through the last argument (a float result)
@@ -71,18 +71,24 @@ namespace cleo
 		return e == kPcSymbols ? kSymbols : size_t(e - kPcSymbols - 1);
 	}
 
-	// A PC variable's address, or one inside it, as 2.11's; NULL if PC SA has no variable there that 2.11 has too.
-	// shortcut: an offset into a variable is kept as it is, right for arrays of numbers, not for structures whose
-	// layout 2.11 changed (64-bit pointers); a table of field offsets would cover those
+	std::vector<size_t> mobileSize(kSymbols);	// 2.11's symbol sizes, as resolved
+
+	// A PC variable's address, or one inside it, as 2.11's; NULL if PC SA has no variable there that 2.11 has too, or
+	// the offset is into a structure (their fields are elsewhere on 2.11) or past either side's end
 	ptr PcData(uint32_t pc)
 	{
 		size_t i = Find(pc);
 		if (i == kSymbols || !kPcSymbols[i].data) { LogOnce(pc, "is no PC variable that 2.11 has"); return NULL; }
-		uint32_t offset = pc - kPcSymbols[i].pc, extent = i + 1 < kSymbols ? kPcSymbols[i + 1].pc - kPcSymbols[i].pc : 0x10000;
-		if (offset >= extent) { LogOnce(pc, "is past PC variable ", kPcSymbols[i].symbol); return NULL; }
-		ptr p = cast<ptr>(Resolve(i));
+		uint32_t offset = pc - kPcSymbols[i].pc;
+		if (offset && offset >= kPcSymbols[i].size)
+		{
+			LogOnce(pc, kPcSymbols[i].size ? "is past PC variable " : "is a field of PC structure ", kPcSymbols[i].symbol);
+			return NULL;
+		}
+		if (resolved[i] == (void *)1) resolved[i] = xdl_sym(game_handle, kPcSymbols[i].symbol, &mobileSize[i]);
+		ptr p = cast<ptr>(resolved[i]);
 		if (!p) { LogOnce(pc, "has no 2.11 symbol ", kPcSymbols[i].symbol); return NULL; }
-		if (offset) LogOnce(pc, "is inside ", kPcSymbols[i].symbol);
+		if (offset && mobileSize[i] && offset >= mobileSize[i]) { LogOnce(pc, "is past 2.11's ", kPcSymbols[i].symbol); return NULL; }
 		return p + offset;
 	}
 
@@ -152,6 +158,7 @@ namespace cleo
 			}
 			return cast<ptr>(FromHandle(uint32_t(value)));
 		}
+		if (ptr p = core::near_ptr(uint32_t(value))) return p;
 		return value ? PcData(uint32_t(value)) : NULL;
 	}
 
@@ -277,5 +284,6 @@ namespace cleo
 		RegisterOpcode(0x0AA7, CALL_FUNCTION_RETURN);
 		RegisterOpcode(0x0AA8, CALL_METHOD_RETURN);
 		utils::log("CLEO: %zu PC functions and variables mapped to 2.11", kSymbols);
+		core::near_pool_init();
 	}
 }

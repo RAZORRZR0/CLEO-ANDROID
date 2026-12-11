@@ -1,5 +1,6 @@
 #include "plus.h"
 #include "../utils.h"
+#include "../core.h"
 
 namespace cleo::plus
 {
@@ -10,6 +11,14 @@ namespace cleo::plus
 	OpcodeResult ALLOCATE_MEMORY(Thread t)		// 0AC8
 	{
 		int32_t size = GetInt(t);
+		if (IsPcScript(t))	// placed so the script can subtract 0AC7's value from it, as on PC (core.cpp)
+		{
+			void *p = size > 0 ? core::near_block(size_t(size)) : NULL;
+			uint32_t v = core::near_value(p);
+			if (size > 0 && !v) utils::log("CLEO: PC scripts' memory is full (%d bytes asked)", size);
+			SetInt(t, int32_t(v));
+			return OR_CONTINUE;
+		}
 		void *p = size > 0 ? calloc(1, size_t(size)) : NULL;
 		SetInt(t, int32_t(ToHandle(p, uint32_t(size > 0 ? size : 0))));
 		return OR_CONTINUE;
@@ -18,6 +27,7 @@ namespace cleo::plus
 	OpcodeResult FREE_MEMORY(Thread t)			// 0AC9
 	{
 		uint32_t h = uint32_t(GetInt(t));
+		if (core::near_ptr(h)) { core::near_free(core::near_ptr(h)); return OR_CONTINUE; }
 		void *p = FromHandle(h);
 		ForgetHandle(h);
 		// only what 0AC8 gave: a label or game address isn't ours to free
